@@ -48,6 +48,11 @@ namespace trinity::game
         using EquipRefresh_t = void* (__fastcall*)(void*, int*);
         EquipRefresh_t    g_refresh = nullptr; // sub_7C88A0
         std::atomic<bool> g_dirty{ false };
+        // PE 3840: the "client" character handle is the server-realm actor, so
+        // ClientComp() hands the refresh the server component and a removed
+        // gem's ability stays until reload. The last edit's client replica
+        // (ClientEquipSlotActorComponent) is the component the refresh needs.
+        std::atomic<uintptr_t> g_refreshComp{ 0 };
         std::atomic<uint64_t> g_snapshotEpoch{ 1 };
 
         void InvalidateSnapshot()
@@ -1516,6 +1521,9 @@ namespace trinity::game
                     if (req.changedThisVisit) InvalidateSnapshot();
                     SyncSlotToProfile(req.charIndex, req.tag, req.component);
                     // Both realms now hold the edit; rebuild its effects on the next pump.
+                    g_refreshComp.store(Dye::FindClientEquipmentReplica(req.component, req.charIndex, req.tag,
+                                                                       req.typeId, req.instanceId),
+                                        std::memory_order_release);
                     g_dirty.store(true, std::memory_order_release);
                     g_editState.store(Equipment::EditState::Synced, std::memory_order_release);
                     LOG("equipment: edit synced op=%d char=%d tag=%u type=%u instance=0x%llX value=%u components=%d holders=%d (client/server verified; native effects deferred).",
@@ -2706,6 +2714,26 @@ namespace trinity::game
     }
 
     // Game-thread refinement queue and optional older-build effect upkeep.
+    namespace
+    {
+        void RefreshEffectsOn(uintptr_t comp)
+        {
+            int err = 0;
+            bool ok = false;
+            __try
+            {
+                g_refresh(reinterpret_cast<void*>(comp), &err);
+                ok = true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+            if (ok)
+                LOG("equipment: effect refresh on client %p err=%d.", reinterpret_cast<void*>(comp), err);
+            else
+                LOG_WARN("equipment: effect refresh faulted on %p - the gear will apply on reload.",
+                         reinterpret_cast<void*>(comp));
+        }
+    }
+
     void Equipment::Tick()
     {
         // 2.04.03 (3460): the per-frame upkeep below the executor (snapshot
@@ -2731,6 +2759,15 @@ namespace trinity::game
         if (core::GetGameVersion().revision >= 3460)
         {
             ProcessPendingRefines();
+            // PE 3840 (test11): event-driven effect rebuild only - one native
+            // refresh on the edited character's CLIENT replica after a synced
+            // edit, never per frame and never on a server/profile component.
+            if (core::IsStreamedTableLayout() && g_refresh && g_dirty.exchange(false, std::memory_order_acq_rel))
+            {
+                const uintptr_t comp = g_refreshComp.exchange(0, std::memory_order_acq_rel);
+                if (comp && GetNativeEquipKind(comp) == NativeEquipKind::Client && CompValid(comp))
+                    RefreshEffectsOn(comp);
+            }
             return;
         }
         PumpSnapshotHint();
@@ -2760,7 +2797,9 @@ namespace trinity::game
         if (revision >= 2800 && revision < 3400) return;
         if (!g_refresh) return;
 
-        const uintptr_t comp = ClientComp();
+        uintptr_t comp = g_refreshComp.exchange(0, std::memory_order_acq_rel);
+        if (!comp || GetNativeEquipKind(comp) != NativeEquipKind::Client || !CompValid(comp))
+            comp = ClientComp();
         if (!comp)
         {
             g_dirty.store(true, std::memory_order_release); // not ready - retry next frame (HEAD behavior)
@@ -2797,6 +2836,8 @@ namespace trinity::game
         {
             int err = 0;
             g_refresh(reinterpret_cast<void*>(comp), &err);
+            LOG("equipment: effect refresh on %p (kind=%d) err=%d.", reinterpret_cast<void*>(comp),
+                static_cast<int>(GetNativeEquipKind(comp)), err);
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
