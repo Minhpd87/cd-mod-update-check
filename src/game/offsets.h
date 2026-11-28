@@ -195,7 +195,8 @@ namespace trinity::game
     // a normal guard/dodge into a native perfect parry/evade with counters.
     inline constexpr const char* kSig_JustWindowEval =
         
-        "48 8B C4 48 89 58 10 44 88 48 20 48 89 48 08 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 D8 FD FF FF 48 81 EC F0 02 00 00 C5 F8 29 70 B8";
+        // PE 3840 @ 0x1409C5A50 (same arg homes, larger frame)
+        "48 8B C4 48 89 58 10 44 88 48 20 48 89 48 08 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 98 FD FF FF 48 81 EC 30 03 00 00 C5 F8 29 70 B8";
 
     // --- Just Core: Just Guard (Perfect Parry) & Just Evade (Perfect Dodge) ---
     // Evaluates timing windows for Perfect Parry (a4 != 0) and Perfect Dodge (a4 == 0).
@@ -266,7 +267,8 @@ namespace trinity::game
         // Anchor 1: struct offset +0x90 setup before manager call
         {"44 8B 82 90 00 00 00 48 8D 54 24 ?? 48 8B 0D ?? ?? ?? ?? 48 8B 09 E8", 12},
         // Anchor 2: struct offset +0x180 setup (RBP frame)
-        {"44 8B 81 80 01 00 00 48 8D 55 ?? 48 8B 0D ?? ?? ?? ?? 48 8B 09 E8", 11},
+        // (PE 3840: the struct field moved +0x180 -> +0x158)
+        {"44 8B 81 58 01 00 00 48 8D 55 ?? 48 8B 0D ?? ?? ?? ?? 48 8B 09 E8", 11},
         // Anchor 3: mov r8d,[rdi] setup before manager call
         {"45 8B 07 48 8D 55 ?? 48 8B 0D ?? ?? ?? ?? 48 8B 09 E8", 7},
         // Anchor 4: struct offset +0xC0 setup
@@ -679,8 +681,9 @@ namespace trinity::game
     // editing it does not change spendable currency.)
     // 1.18.0.2 Native GetItemQuantity (sub_1582880 @ 0x141582880)
     // Called by HUD wallet, vendor shops, and crafting recipes
+    // PE 3840 @ 0x141A34C50: same (holder, itemKey) accessor; the iteminfo read is an inline table get.
     inline constexpr const char* kSig_InvGetItemQty =
-        "66 89 54 24 10 53 57 48 83 EC 28 0F B7 DA";
+        "48 89 5C 24 10 57 48 83 EC 20 0F B7 DA E8 ?? ?? ?? ?? 48 8B F8 48 85 C0";
     // OBSOLETE in TU 2.02.00 (0 hits in final scan; kept for reference).
     inline constexpr const char* kSig_InvGetItemQty_Legacy =
         "48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 48 83 EC 20 49 8B E8 0F B7 DA";
@@ -743,8 +746,9 @@ namespace trinity::game
     // PE 1.0.0.3663 money HUD counter (ctrl, delta, animate, noPopup, total),
     // unique @ 0x1410FB490: [ctrl+0xE0] = delta, [ctrl+0xD8] += delta.
     inline constexpr const char* kSig_HudMoneyCounter_3663 =
+        // PE 3840 @ 0x14116F330: same (ctrl, delta, animate, noPopup, total); also stores the two flags at +0x100/+0x101.
         "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 56 41 57 48 8D 6C 24 B0 48 81 EC 50 01 00 00 "
-        "45 0F B6 F9 45 0F B6 F0 48 8B F1 48 89 91 E0 00 00 00";
+        "45 0F B6 F9 45 0F B6 F0 48 8B F9 44 88 89 00 01 00 00";
     // Its queued money-HUD call site, unique @ 0x14A45EC1D (mov byte [rbx+34h],1; call).
     inline constexpr const char* kSig_HudMoneyCallSite_3663 =
         "C6 43 34 01 E8 ?? ?? ?? ?? 48 8B 07 48 89 F9 FF 90 18 01 00 00";
@@ -806,8 +810,9 @@ namespace trinity::game
     // holders makes the edit real, usable, and non-reverting (live-proven).
     // TU 2.01+ Per-holder insert planner (unique match @ 0x142A18960 in .data2)
     inline constexpr const char* kSig_InvHolderInsert =
+        // PE 3840 @ 0x142F26E30 (same 4 arg homes; frame 0x2E0 -> 0x2D0)
         "48 89 5C 24 20 4C 89 44 24 18 48 89 54 24 10 48 89 4C 24 08 55 56 57 41 54 "
-        "41 55 41 56 41 57 48 8D AC 24 20 FE FF FF 48 81 EC E0 02 00 00";
+        "41 55 41 56 41 57 48 8D AC 24 30 FE FF FF 48 81 EC D0 02 00 00";
 
     // TU 2.00 Per-holder insert planner (unique match @ 0x142A18960)
     inline constexpr const char* kSig_InvHolderInsert_TU200 =
@@ -851,7 +856,8 @@ namespace trinity::game
     // Unique byte signature.
     // TU 2.01+ Transaction Commit (unique match @ 0x142A9A260)
     inline constexpr const char* kSig_InvCommit =
-        "48 89 5C 24 20 48 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 D0 FC FF FF 48 81 EC";
+        // PE 3840 @ 0x142FB7A70
+        "48 89 5C 24 20 48 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 60 FD FF FF 48 81 EC B0 03 00 00";
 
     // Legacy (TU 2.00 and earlier) Transaction Commit
     // OBSOLETE in TU 2.02.00 (0 hits in final scan; kept for reference).
@@ -1064,6 +1070,29 @@ namespace trinity::game
         "E8 ?? ?? ?? ?? 48 81 C7 E0 00 00 00 48 3B FE 75 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 90 48 8D 4D ?? "
         "E8 ?? ?? ?? ?? 90 48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ??";
     inline constexpr uintptr_t kOff_AddItemRecipe3663_Plan = 43;
+    // PE 1.0.0.3840 (@ 0x142F86EC2, live-traced 2026-11-28): same build/plan, but the
+    // commit is per BUCKET now:
+    //   for each placement p:
+    //     key = *bucketOfType(holder, &tmp, u16 p[+8], 0)     (0x142446960)
+    //     b   = holder bucket with b[+0x10] == key
+    //     commit(b, &err, p, u16 p[+0xD8], flag(holder))       (0x142759850, flag 0x142437BA0)
+    //   freePlacements(&out); freeItems(&in); dtor(itemVal)
+    inline constexpr const char* kSig_AddItemRecipe_3840 =
+        "C6 44 24 40 01 C6 44 24 38 00 C6 44 24 30 00 48 8D 45 ?? 48 89 44 24 28 66 44 89 74 24 20 "
+        "4C 8D 4D ?? 4D 8B C4 48 8D 55 ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B 75 ?? 8B 45 ?? 4C 69 F8 E0 "
+        "00 00 00 4C 03 FE 49 3B F7 74 ?? 0F 1F 80 00 00 00 00 44 0F B7 B6 D8 00 00 00 45 33 C9 44 "
+        "0F B7 46 08 48 8D 95 ?? ?? ?? ?? 49 8B CD E8 ?? ?? ?? ?? 44 0F B7 00 49 8B 45 18 41 8B 4D "
+        "20 48 8D 14 C8 48 3B C2 74 ?? 48 8B 18 66 44 39 43 10 74 ?? 48 83 C0 08 48 3B C2 75 ?? 8B "
+        "05 ?? ?? ?? ?? 89 45 ?? 48 81 C6 E0 00 00 00 49 3B F7 75 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 90 "
+        "48 8D 4D ?? E8 ?? ?? ?? ?? 90 48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ?? E9 ?? ?? ?? ?? 48 85 DB "
+        "74 ?? 49 8B CD E8 ?? ?? ?? ?? 88 44 24 20 45 0F B7 CE 4C 8B C6 48 8D 55 ?? 48 8B CB E8 ?? "
+        "?? ?? ??";
+    inline constexpr uintptr_t kOff_AddItemRecipe3840_Plan         = 44;
+    inline constexpr uintptr_t kOff_AddItemRecipe3840_BucketOfType = 104;
+    inline constexpr uintptr_t kOff_AddItemRecipe3840_Free         = 174;
+    inline constexpr uintptr_t kOff_AddItemRecipe3840_Dtor         = 197;
+    inline constexpr uintptr_t kOff_AddItemRecipe3840_Flag         = 215;
+    inline constexpr uintptr_t kOff_AddItemRecipe3840_Commit       = 238;
 
     // TrItemValue ctor (TU 2.01 verified @ 0x14234F210): void f(itemVal, u16* typeId, i64 qty).
     // Self-contained - fills subtype/durability/flags/sub-lists from the item
@@ -1181,6 +1210,10 @@ namespace trinity::game
     // the matching allocator. A server thread has both set, so flip both.
     inline constexpr uintptr_t kTls_RealmGlobals_TU204 = 0x1EB; // u8
     inline constexpr uintptr_t kTls_RealmHeap_TU204    = 0x1FE; // u8
+    // PE 3840: both bytes moved +0x10 (exe-wide gs:[58h] TLS refs: 0x1FB x2878, 0x20E x6572;
+    // 0x1EB/0x1FE now 4/12 stray hits).
+    inline constexpr uintptr_t kTls_RealmGlobals_3840 = 0x1FB; // u8
+    inline constexpr uintptr_t kTls_RealmHeap_3840    = 0x20E; // u8
     inline constexpr uintptr_t kTls_RealmFlag_TU201 = 509; // u8: 0 = client, 1 = server (TU 2.01+ PE rev >= 2760, 0x1FD)
     inline constexpr uintptr_t kTls_RealmFlag       = 498; // u8: 0 = client, 1 = server (TU 2.00 / legacy, 0x1F2)
 
@@ -1459,7 +1492,8 @@ namespace trinity::game
     // IDB match at 0x8FC348. Unique block.
     // TU 2.01+ direct function entry for FrameTimerUpdate (unique match @ 0x140A541C0):
     inline constexpr const char* kSig_FrameTimerBody =
-        "48 8B C4 48 89 58 10 48 89 68 18 56 57 41 54 41 56 41 57 48 81 EC B0 01 00 00 C5 F8 29 70";
+        // PE 3840 @ 0x140C699B0
+        "48 8B C4 48 89 58 10 48 89 68 18 48 89 70 20 57 41 54 41 55 41 56 41 57 48 81 EC C0 01 00 00";
 
     // Legacy (TU 2.00 and earlier) body scan
     // OBSOLETE in TU 2.02.00 (0 hits in final scan; kept for reference).
@@ -1609,7 +1643,8 @@ namespace trinity::game
     //     "48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 50 40 48 8B D7 48 8B 88 E0 0E 00 00"
     inline constexpr const char* kSig_EnvManager =
         
-        "48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 50 60 48 8B 88 70 0F 00 00 48 8B 81 90 00 00 00";
+        // PE 3840 @ 0x143990086: the field moved +0xF70 -> +0xF48
+        "48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 50 60 48 8B 88 48 0F 00 00 48 8B 81 90 00 00 00";
     inline constexpr uintptr_t kOff_EnvManager_Mov = 3;
     inline constexpr int       kLen_EnvManager_Mov = 7;
 
@@ -1771,7 +1806,8 @@ namespace trinity::game
     //     TU 2.02: void f(void* comp, uint16_t slotTag, int channel, const uint8_t* rec)
     // Works universally for ALL equipped components (Player characters AND Mounts/Vehicles).
     inline constexpr const char* kSig_DyeApplySlot =
-        "48 89 5C 24 18 4C 89 4C 24 20 66 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 30 4D 8B";
+        // PE 3840 @ 0x143067560
+        "48 89 5C 24 10 4C 89 4C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 30 4D 8B E9 41 8B F0";
     // OBSOLETE in TU 2.02.00 (0 hits in final scan; kept for reference).
     inline constexpr const char* kSig_DyeApplySlot_Legacy =
         "48 83 EC 30 41 0F B7 D9 48 8B FA 48 8B E9 48 8B 41 08 48 8D 50 08 45 33 FF";
@@ -1858,7 +1894,8 @@ namespace trinity::game
     // PE 1.0.0.3663: 0x140ACC680 (no r9b home spill; channel -> r13b,
     // entry -> rsi, comp -> r15). Unique in the 3663 exe.
     inline constexpr const char* kSig_DyeVisualClear =
-        "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 70 45 0F B6 E9 45 0F B7 F0 48 8B F2 4C 8B F9";
+        // PE 3840 @ 0x140B13FA0: same (rcx, rdx, u16 r8, u8 r9) - r9b now homed to [rsp+20h]
+        "48 89 5C 24 18 44 88 4C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 70 45 0F B7 F0 48 8B FA 48 8B F1";
     // OBSOLETE in TU 2.02.00 (0 hits in final scan; kept for reference).
     inline constexpr const char* kSig_DyeVisualClear_Legacy =
         "48 89 5C 24 18 44 88 4C 24 20 55 56 57 41 54 41 55 41 56 41 57 "

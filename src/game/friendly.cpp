@@ -494,6 +494,19 @@ namespace trinity::game
         constexpr uint8_t kSiteMatchJunkTail[] = { 0xC5, 0xFC, 0x11, 0x01 }; // at +11
         // PE 3663: the junk became `sub ebx,[rip+X]` (2B 1D rel32, 6 bytes) - tail at +10.
         constexpr uint8_t kSiteMatchJunkHead2[] = { 0xC5, 0xFC, 0x10, 0x07, 0x2B, 0x1D };
+        // PE 3840 setter B (new record in rbx, container rdi; see BuildSavedRegsPrefix).
+        //   Overwrite: vmovups ymm1..xmm4,[rbx..] ; vmovsd xmm0,[rbx+70h] ; mov rax,[rdi] ; vmovups [rax],ymm1
+        //   Append   : mov rax,[rdi] ; vmovups ymm0,[rbx] ; vmovups [rcx+rax],ymm0   (hook at +3, 9 bytes)
+        //   Match    : vmovups ymm0,[rbx] ; vmovups [rcx],ymm0 ; vmovups ymm1,[rbx+20h] ; vmovups [rcx+20h],ymm1
+        constexpr uint8_t kSiteOverwriteRbx[] = {
+            0xC5, 0xFC, 0x10, 0x0B, 0xC5, 0xFC, 0x10, 0x53, 0x20, 0xC5, 0xFC, 0x10, 0x5B, 0x40,
+            0xC5, 0xF8, 0x10, 0x63, 0x60, 0xC5, 0xFB, 0x10, 0x43, 0x70, 0x48, 0x8B, 0x07,
+            0xC5, 0xFC, 0x11, 0x08 };
+        constexpr uint8_t kSiteAppendRbx[] = {
+            0x48, 0x8B, 0x07, 0xC5, 0xFC, 0x10, 0x03, 0xC5, 0xFC, 0x11, 0x04, 0x01 };
+        constexpr uint8_t kSiteMatchRbx[] = {
+            0xC5, 0xFC, 0x10, 0x03, 0xC5, 0xFC, 0x11, 0x01,
+            0xC5, 0xFC, 0x10, 0x4B, 0x20, 0xC5, 0xFC, 0x11, 0x49, 0x20 };
 
         static_assert(sizeof(kCaveOverwrite) == 0x73 && sizeof(kCaveAppend) == 0x6D && sizeof(kCaveMatch) == 0x71,
                       "cave prefix sizes (jump displacements depend on them)");
@@ -574,7 +587,62 @@ namespace trinity::game
         // then patches `jmp cave` + nops over the `len` displaced bytes.
         // `junkRip`: the displaced bytes contain `add word [rip+X],bx` at +4
         // (7 bytes); it is re-emitted as `mov r11,abs ; add word [r11],bx`.
-        bool InstallStoreCave(StoreKind kind, uintptr_t fn, uintptr_t ret, uint8_t* site, size_t len, bool junkRip)
+        // PE 3840 setter B (live-verified 2026-11-29, +5 -> +50): the setter
+        // swapped registers - new record = rbx, container = rdi, id-match
+        // element = rcx - and its append copy starts after rax/rcx hold the
+        // destination. This prefix saves every volatile register it touches, so
+        // it can sit on any of the three copies:
+        //   push rax,rcx,rdx,r8-r11 ; caller check ; mult (x100, 0 = off)
+        //   r10 = old (per kind) ; r11 = [rbx+8] - old ; 1..100 gain only
+        //   [rbx+8] = min(old + round(gain*mult/100), 100) ; count/last ; pops
+        // Flags are clobbered; every displaced site is followed by code that
+        // sets flags before reading them.
+        size_t BuildSavedRegsPrefix(StoreKind kind, uintptr_t ret, uint32_t frame, uint8_t* c)
+        {
+            size_t n = 0;
+            size_t jumps[5]{};
+            int nj = 0;
+            auto put = [&](std::initializer_list<uint8_t> b) { for (uint8_t x : b) c[n++] = x; };
+            auto put64 = [&](uint64_t v) { std::memcpy(c + n, &v, 8); n += 8; };
+            auto jcc = [&](uint8_t op) { put({ 0x0F, op, 0, 0, 0, 0 }); jumps[nj++] = n - 4; };
+
+            put({ 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53 }); // 7 pushes (+0x38)
+            put({ 0x48, 0xB8 }); put64(ret);                                         // mov rax, <ret>
+            const uint32_t disp = frame + 0x38;
+            put({ 0x48, 0x39, 0x84, 0x24 }); std::memcpy(c + n, &disp, 4); n += 4;  // cmp [rsp+disp], rax
+            jcc(0x85);                                                               // jne skip
+            put({ 0x49, 0xB8 }); put64(reinterpret_cast<uint64_t>(g_storeData));     // mov r8, <data>
+            put({ 0x4D, 0x8B, 0x08, 0x4D, 0x85, 0xC9 });                             // mov r9,[r8] ; test r9,r9
+            jcc(0x84);                                                               // jz skip
+            if (kind == StoreKind::Overwrite)
+                put({ 0x48, 0x8B, 0x07, 0x4C, 0x8B, 0x50, 0x08 });                   // mov rax,[rdi] ; mov r10,[rax+8]
+            else if (kind == StoreKind::Append)
+                put({ 0x45, 0x31, 0xD2 });                                           // xor r10d,r10d
+            else
+                put({ 0x4C, 0x8B, 0x51, 0x08 });                                     // mov r10,[rcx+8]
+            put({ 0x4C, 0x8B, 0x5B, 0x08, 0x4D, 0x2B, 0xDA });                       // mov r11,[rbx+8] ; sub r11,r10
+            jcc(0x8E);                                                               // jle skip
+            put({ 0x49, 0x83, 0xFB, 0x64 });                                         // cmp r11,100
+            jcc(0x8F);                                                               // jg skip
+            put({ 0x4D, 0x0F, 0xAF, 0xD9, 0x49, 0x8D, 0x43, 0x32,                    // imul r11,r9 ; lea rax,[r11+50]
+                  0x33, 0xD2, 0xB9, 0x64, 0x00, 0x00, 0x00, 0x48, 0xF7, 0xF1,        // xor edx,edx ; mov ecx,100 ; div rcx
+                  0x49, 0x03, 0xC2 });                                               // add rax,r10
+            put({ 0x48, 0x83, 0xF8, 0x64, 0x7E, 0x05, 0xB8, 0x64, 0x00, 0x00, 0x00 }); // cap at 100
+            put({ 0x48, 0x3B, 0x43, 0x08 });                                         // cmp rax,[rbx+8]
+            jcc(0x8E);                                                               // jle skip
+            put({ 0x48, 0x89, 0x43, 0x08, 0xF0, 0x49, 0xFF, 0x40, 0x08,              // mov [rbx+8],rax ; lock inc [r8+8]
+                  0x4D, 0x89, 0x50, 0x10, 0x49, 0x89, 0x40, 0x18 });                 // last old / last new
+            for (int i = 0; i < nj; ++i)
+            {
+                const int32_t r = static_cast<int32_t>(n - (jumps[i] + 4));
+                std::memcpy(c + jumps[i], &r, 4);
+            }
+            put({ 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58 }); // pops
+            return n;
+        }
+
+        bool InstallStoreCave(StoreKind kind, uintptr_t fn, uintptr_t ret, uint8_t* site, size_t len, bool junkRip,
+                              bool savedRegs = false)
         {
             if (!site || len < 5 || len > sizeof(StoreSite::orig) || g_storeSiteCount >= kMaxStoreSites)
                 return false;
@@ -584,19 +652,25 @@ namespace trinity::game
                 LOG_WARN("friendly: store hook - no usable unwind info for setter 0x%p.", reinterpret_cast<void*>(fn));
                 return false;
             }
-            const uint8_t* prefix = kind == StoreKind::Overwrite ? kCaveOverwrite
-                                  : kind == StoreKind::Append    ? kCaveAppend : kCaveMatch;
-            const size_t prefixLen = kind == StoreKind::Overwrite ? sizeof(kCaveOverwrite)
-                                   : kind == StoreKind::Append    ? sizeof(kCaveAppend) : sizeof(kCaveMatch);
-
             uint8_t stub[kStoreCaveStride]{};
             size_t n = 0;
-            std::memcpy(stub, prefix, prefixLen);
-            const uint64_t retA = ret, dataA = reinterpret_cast<uint64_t>(g_storeData);
-            std::memcpy(stub + 0x02, &retA, 8);
-            std::memcpy(stub + 0x0E, &frame, 4);
-            std::memcpy(stub + 0x16, &dataA, 8);
-            n = prefixLen;
+            if (savedRegs)
+            {
+                n = BuildSavedRegsPrefix(kind, ret, frame, stub);
+            }
+            else
+            {
+                const uint8_t* prefix = kind == StoreKind::Overwrite ? kCaveOverwrite
+                                      : kind == StoreKind::Append    ? kCaveAppend : kCaveMatch;
+                const size_t prefixLen = kind == StoreKind::Overwrite ? sizeof(kCaveOverwrite)
+                                       : kind == StoreKind::Append    ? sizeof(kCaveAppend) : sizeof(kCaveMatch);
+                std::memcpy(stub, prefix, prefixLen);
+                const uint64_t retA = ret, dataA = reinterpret_cast<uint64_t>(g_storeData);
+                std::memcpy(stub + 0x02, &retA, 8);
+                std::memcpy(stub + 0x0E, &frame, 4);
+                std::memcpy(stub + 0x16, &dataA, 8);
+                n = prefixLen;
+            }
             if (junkRip && site[4] == 0x2B)
             {
                 // PE 3663 site: C5 FC 10 07 | 2B 1D rel32   (len 10)
@@ -656,10 +730,21 @@ namespace trinity::game
         void InstallSetter(uintptr_t fn, uintptr_t ret)
         {
             uint8_t* ow = FindInFunction(fn, kFriendlyStoreSite, sizeof(kFriendlyStoreSite));
-            if (!InstallStoreCave(StoreKind::Overwrite, fn, ret, ow, 9, false))
-                LOG_WARN("friendly: store hook - overwrite copy not found in setter 0x%p.", reinterpret_cast<void*>(fn));
             uint8_t* ap = FindInFunction(fn, kSiteAppend, sizeof(kSiteAppend));
-            if (!InstallStoreCave(StoreKind::Append, fn, ret, ap, 10, false))
+            size_t apLen = 10;
+            // PE 3840 setter B layout (new record in rbx): used only when the
+            // rdi layout is absent, so setters that still match keep their caves.
+            const bool rbxNew = !ow && !ap;
+            if (rbxNew)
+            {
+                ow = FindInFunction(fn, kSiteOverwriteRbx, sizeof(kSiteOverwriteRbx));
+                ap = FindInFunction(fn, kSiteAppendRbx, sizeof(kSiteAppendRbx));
+                if (ap) ap += 3; // past `mov rax,[rdi]`: hook the two copy instructions
+                apLen = 9;
+            }
+            if (!InstallStoreCave(StoreKind::Overwrite, fn, ret, ow, 9, false, rbxNew))
+                LOG_WARN("friendly: store hook - overwrite copy not found in setter 0x%p.", reinterpret_cast<void*>(fn));
+            if (!InstallStoreCave(StoreKind::Append, fn, ret, ap, apLen, false, rbxNew))
                 LOG_WARN("friendly: store hook - append copy not found in setter 0x%p (new relationships stay unscaled).",
                          reinterpret_cast<void*>(fn));
             bool junk = false;
@@ -685,7 +770,12 @@ namespace trinity::game
                     mtLen = 10;
                 }
             }
-            if (!InstallStoreCave(StoreKind::Match, fn, ret, mt, mtLen, junk))
+            if (!mt && rbxNew)
+            {
+                mt = FindInFunction(fn, kSiteMatchRbx, sizeof(kSiteMatchRbx));
+                mtLen = 8;
+            }
+            if (!InstallStoreCave(StoreKind::Match, fn, ret, mt, mtLen, junk, rbxNew))
                 LOG_WARN("friendly: store hook - id-match copy not found in setter 0x%p.", reinterpret_cast<void*>(fn));
         }
 

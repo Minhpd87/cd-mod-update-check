@@ -99,6 +99,13 @@ namespace trinity::game
                                                      void* placement, uint16_t slotIdx,
                                                      uint16_t pad, void* vec1, void* vec2);
         using CommitPlacement4_t = void*(__fastcall*)(void* holder, int* err, void* placement, uint16_t slotIdx);
+        // PE 3840 per-bucket commit and its two helpers (see kSig_AddItemRecipe_3840).
+        using BucketOfType_t = uint16_t*(__fastcall*)(void* holder, uint16_t* out, uint16_t itemType, uint8_t idx);
+        using CommitFlag_t   = uint8_t(__fastcall*)(void* holder);
+        using CommitBucket_t = void*(__fastcall*)(void* bucket, int* err, void* placement, uint16_t slotIdx, uint8_t flag);
+        BucketOfType_t oBucketOfType = nullptr;
+        CommitFlag_t   oCommitFlag   = nullptr;
+        CommitBucket_t oCommitBucket = nullptr;
         using FreePlacements_t  = void(__fastcall*)(void* vec);
         using ItemValueDtor_t   = void(__fastcall*)(void* itemVal);
         GetItemQty_t      oGetItemQty      = nullptr;
@@ -339,6 +346,8 @@ namespace trinity::game
 
         void EnsureTablesResolved();
 
+        bool StringField(uintptr_t fieldAddr, char* out, size_t n);
+
         // Resolve a def pointer out of one of the shared-layout "*info" tables.
         bool DefForRow(uintptr_t tableGlobal, uint16_t row, uintptr_t* out)
         {
@@ -371,6 +380,19 @@ namespace trinity::game
             return true;
         }
 
+        // PE 3840+: a row's string key (row +0x08 -> string object -> char*).
+        bool RowKeyForIndex(uintptr_t tableGlobal, uint32_t row, char* out, size_t n)
+        {
+            if (!tableGlobal || !core::IsStreamedTableLayout()) return false;
+            uintptr_t table = 0, rows = 0;
+            uint32_t count = 0;
+            if (!ReadPtr(tableGlobal, &table) || table < kMinPointer ||
+                !Read32(table + core::GetTableCountOffset(), &count) || row >= count ||
+                !ReadPtr(table + core::GetTableRowsOffset(), &rows) || rows < kMinPointer)
+                return false;
+            return StringField(rows + static_cast<uintptr_t>(row) * core::GetTableRowStride() + 0x08, out, n);
+        }
+
         // A plain string field: fieldAddr -> string object -> char*. Shared by
         // every *info row's _stringKey and by stringinfo's _buffer.
         bool StringField(uintptr_t fieldAddr, char* out, size_t n)
@@ -386,6 +408,8 @@ namespace trinity::game
         // typeId -> def -> string object -> char* key. All reads guarded.
         bool KeyForType(uint16_t typeId, char* out, size_t n)
         {
+            if (core::IsStreamedTableLayout())
+                return RowKeyForIndex(g_itemTableGlobal, typeId, out, n);
             uintptr_t def = 0;
             if (!DefForRow(g_itemTableGlobal, typeId, &def)) return false;
             return StringField(def + kOff_ItemDef_Key, out, n);
@@ -1409,8 +1433,14 @@ namespace trinity::game
 
         // The localised name ("Private Storage"), or false if the table or the
         // text did not resolve. Callers fall back to the engine key.
+        // PE 3840 InventoryInfo def (live 2026-11-28, and the expand setter 0x142446190
+        // computes cap = def[+0x0E] + expand): key moved to the row, default +0x0E, max +0x12.
+        uintptr_t InvDefSlotsOff() { return core::IsStreamedTableLayout() ? 0x0E : kOff_InvDef_DefSlots; }
+        uintptr_t InvDefMaxOff()   { return core::IsStreamedTableLayout() ? 0x12 : kOff_InvDef_MaxSlots; }
+
         bool StorageNameForType(uint16_t type, char* out, size_t n)
         {
+            if (core::IsStreamedTableLayout()) return false; // PE 3840: name field not located yet -> key
             uintptr_t def = 0;
             if (!DefForRow(g_invTableGlobal, type, &def)) return false;
             return LocString(def + kOff_InvDef_Name, out, n);
@@ -1419,6 +1449,8 @@ namespace trinity::game
         // The engine key ("WareHouse"), which every row has.
         bool StorageKeyForType(uint16_t type, char* out, size_t n)
         {
+            if (core::IsStreamedTableLayout())
+                return RowKeyForIndex(g_invTableGlobal, type, out, n);
             uintptr_t def = 0;
             if (!DefForRow(g_invTableGlobal, type, &def)) return false;
             return StringField(def + kOff_InvDef_Key, out, n);
@@ -1431,8 +1463,8 @@ namespace trinity::game
         {
             uintptr_t def = 0;
             if (!DefForRow(g_invTableGlobal, type, &def)) return false;
-            return Read16(def + kOff_InvDef_DefSlots, def_) &&
-                   Read16(def + kOff_InvDef_MaxSlots, max_);
+            return Read16(def + InvDefSlotsOff(), def_) &&
+                   Read16(def + InvDefMaxOff(), max_);
         }
 
         // --- Grouped snapshot (render thread only) --------------------------
@@ -1639,8 +1671,10 @@ namespace trinity::game
         // failures needed a way to tell "no TLS chain" from "byte not a bool".
         bool WriteRealmFlagsImpl(uintptr_t heapFlag, uint8_t value)
         {
+            const bool r3840 = core::IsStreamedTableLayout();
             if (core::GetGameVersion().revision >= 3400 &&
-                !RawWrite8(heapFlag - kTls_RealmHeap_TU204 + kTls_RealmGlobals_TU204, value))
+                !RawWrite8(r3840 ? heapFlag - kTls_RealmHeap_3840 + kTls_RealmGlobals_3840
+                                 : heapFlag - kTls_RealmHeap_TU204 + kTls_RealmGlobals_TU204, value))
                 return false;
             return RawWrite8(heapFlag, value);
         }
@@ -1662,7 +1696,7 @@ namespace trinity::game
             if (!RawReadPtr(tlsArray, &tls) || !tls) return 0;
             if (core::GetGameVersion().revision >= 3400)
             {
-                const uintptr_t addr = tls + kTls_RealmHeap_TU204;
+                const uintptr_t addr = tls + (core::IsStreamedTableLayout() ? kTls_RealmHeap_3840 : kTls_RealmHeap_TU204);
                 uint8_t v = 0;
                 if (!RawRead8(addr, &v) || v > 1) return 0;
                 if (outVal) *outVal = v;
@@ -3023,10 +3057,92 @@ namespace trinity::game
             __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
 
+        // PE 3840: every table has its own copy of one generic getter
+        //     getter(table rcx, key edx): cmp edx,[rcx+20h] ; ... rows [rcx+18h], stride 30h
+        // and its loader (a call inside the getter) names the table with
+        // `lea r8,"<name>"`. The table global is whatever `mov rcx,[rip+G]`
+        // feeds a call to that getter.
+        constexpr const char* kSig_TableGetter3840 =
+            "48 89 5C 24 08 48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 30 8B EA 48 8B F1 3B 51 20 0F 83";
+
+        struct GlobalHunt { std::vector<TableName>* tables; size_t found; };
+
+        bool VisitTableGlobalLoad(uintptr_t m, void* ctx)
+        {
+            auto* h = static_cast<GlobalHunt*>(ctx);
+            __try
+            {
+                const uint8_t* p = reinterpret_cast<const uint8_t*>(m);
+                for (int k = 7; k < 17; ++k)
+                {
+                    if (p[k] != 0xE8) continue;
+                    const uintptr_t target = mem::ResolveCall(m + k);
+                    for (auto& tn : *h->tables)
+                        if (tn.lookup == target && !tn.global)
+                        {
+                            tn.global = mem::ResolveRipAt(m, 7);
+                            ++h->found;
+                            break;
+                        }
+                    break;
+                }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+            return h->found >= h->tables->size(); // stop once every getter has its global
+        }
+
+        // The getter's loader (one of its calls) names the table with `lea r8,"<name>"`.
+        void GetterTableName(uintptr_t g, char* out, size_t n)
+        {
+            __try
+            {
+                const uint8_t* p = reinterpret_cast<const uint8_t*>(g);
+                for (int i = 0; i < 0x140 && !out[0]; ++i)
+                {
+                    if (p[i] != 0xE8) continue;
+                    const uint8_t* fn = p + i + 5 + *reinterpret_cast<const int32_t*>(p + i + 1);
+                    // Stop at the callee's `ret ; int3`: the shared stream helper has no name
+                    // but the function after it does ("gamedata/binarymisc__/bin/").
+                    for (int j = 0; j < 0x200; ++j)
+                    {
+                        if (fn[j] == 0xC3 && fn[j + 1] == 0xCC) break;
+                        if (fn[j] == 0x4C && fn[j + 1] == 0x8D && fn[j + 2] == 0x05)
+                        {
+                            const uint8_t* str = fn + j + 7 + *reinterpret_cast<const int32_t*>(fn + j + 3);
+                            ReadCString(reinterpret_cast<uintptr_t>(str), out, n);
+                            break;
+                        }
+                    }
+                }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+
+        void BuildTableNames3840()
+        {
+            const auto getters = mem::FindAllMatches(kSig_TableGetter3840, 1024);
+            for (const uintptr_t g : getters)
+            {
+                TableName tn{};
+                tn.lookup = g;
+                GetterTableName(g, tn.name, sizeof(tn.name));
+                g_tableNames3663.push_back(tn);
+            }
+            GlobalHunt hunt{ &g_tableNames3663, 0 };
+            mem::FindPatternIf("48 8B 0D ?? ?? ?? ??", &VisitTableGlobalLoad, &hunt);
+            LOG_INFO("inventory: %zu data tables indexed (PE 3840 layout, %zu globals).",
+                     g_tableNames3663.size(), hunt.found);
+        }
+
         void BuildTableNames3663()
         {
             if (g_tableNamesBuilt) return;
             g_tableNamesBuilt = true;
+            if (core::IsStreamedTableLayout())
+            {
+                BuildTableNames3840();
+                return;
+            }
             const auto hits = mem::FindAllMatches("48 8B 0D ?? ?? ?? ?? 44 3B 41 28", 1024);
             for (const uintptr_t m : hits)
             {
@@ -3062,9 +3178,11 @@ namespace trinity::game
                 {
                     uintptr_t def0 = 0, def1 = 0;
                     char k0[16]{}, k1[16]{};
-                    if (DefForRow(tn.global, 0, &def0) && DefForRow(tn.global, 1, &def1) &&
-                        ReadRowKey(def0, k0, sizeof(k0)) && ReadRowKey(def1, k1, sizeof(k1)) &&
-                        strcmp(k0, "Money") == 0 && strcmp(k1, "Character") == 0)
+                    const bool keys = core::IsStreamedTableLayout()
+                        ? (RowKeyForIndex(tn.global, 0, k0, sizeof(k0)) && RowKeyForIndex(tn.global, 1, k1, sizeof(k1)))
+                        : (DefForRow(tn.global, 0, &def0) && DefForRow(tn.global, 1, &def1) &&
+                           ReadRowKey(def0, k0, sizeof(k0)) && ReadRowKey(def1, k1, sizeof(k1)));
+                    if (keys && strcmp(k0, "Money") == 0 && strcmp(k1, "Character") == 0)
                     {
                         LOG_OK("inventory: table 'Inventory' resolved by row data (3663) -> %p",
                                reinterpret_cast<void*>(tn.global));
@@ -3376,12 +3494,11 @@ namespace trinity::game
         if (!mem::InstallHook("inventory: item-count accessor", kSig_InvGetItemQty, nullptr,
                               &hkGetItemQty, &oGetItemQty, &g_qtyTarget, 4))
         {
-            if (!mem::InstallHook("inventory: item-count accessor legacy", kSig_InvGetItemQty_Legacy,
-                                  core::GetGameVersion().revision >= 3400
-                                      ? nullptr // expected miss on 2.04; the durable walk owns holder capture
-                                      : "holder capture uses the controlled character",
-                                  &hkGetItemQty, &oGetItemQty, &g_qtyTarget, 4) &&
-                core::GetGameVersion().revision < 3400)
+            // Never on 2.04+: on PE 3840 this TU <=2.01 sig matches an unrelated function.
+            if (core::GetGameVersion().revision < 3400 &&
+                !mem::InstallHook("inventory: item-count accessor legacy", kSig_InvGetItemQty_Legacy,
+                                  "holder capture uses the controlled character",
+                                  &hkGetItemQty, &oGetItemQty, &g_qtyTarget, 4))
                 return false;
         }
 
@@ -3472,7 +3589,29 @@ namespace trinity::game
                 recipe = mem::FindAllMatches(kSig_AddItemRecipe_3663, 2);
                 planOff = kOff_AddItemRecipe3663_Plan;
             }
-            if (recipe.size() == 1)
+            bool r3840 = false;
+            if (recipe.empty())
+            {
+                recipe = mem::FindAllMatches(kSig_AddItemRecipe_3840, 2);
+                planOff = kOff_AddItemRecipe3840_Plan;
+                r3840 = true;
+            }
+            if (recipe.size() == 1 && r3840)
+            {
+                // PE 3840: called directly, nothing hooked (the commit no longer sees the holder).
+                const uintptr_t a = recipe[0];
+                oHolderInsert   = reinterpret_cast<HolderInsert_t>(mem::ResolveCall(a + planOff));
+                oBucketOfType   = reinterpret_cast<BucketOfType_t>(mem::ResolveCall(a + kOff_AddItemRecipe3840_BucketOfType));
+                oCommitFlag     = reinterpret_cast<CommitFlag_t>(mem::ResolveCall(a + kOff_AddItemRecipe3840_Flag));
+                oCommitBucket   = reinterpret_cast<CommitBucket_t>(mem::ResolveCall(a + kOff_AddItemRecipe3840_Commit));
+                oFreePlacements = reinterpret_cast<FreePlacements_t>(mem::ResolveCall(a + kOff_AddItemRecipe3840_Free));
+                oItemValueDtor  = reinterpret_cast<ItemValueDtor_t>(mem::ResolveCall(a + kOff_AddItemRecipe3840_Dtor));
+                LOG_OK("inventory: native add-item recipe resolved @ %p (PE 3840 per-bucket commit: plan %p, bucket %p, flag %p, commit %p).",
+                       reinterpret_cast<void*>(a), reinterpret_cast<void*>(oHolderInsert),
+                       reinterpret_cast<void*>(oBucketOfType), reinterpret_cast<void*>(oCommitFlag),
+                       reinterpret_cast<void*>(oCommitBucket));
+            }
+            else if (recipe.size() == 1)
             {
                 const uintptr_t a = recipe[0];
                 oHolderInsert     = reinterpret_cast<HolderInsert_t>(mem::ResolveCall(a + planOff));
@@ -3507,10 +3646,10 @@ namespace trinity::game
         if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"))
             oNtQueryInfoThread = reinterpret_cast<NtQueryInformationThread_t>(
                 GetProcAddress(ntdll, "NtQueryInformationThread"));
-        if (!oCommitPlacement || !oFreePlacements || !oNtQueryInfoThread)
+        if (!(oCommitPlacement || oCommitBucket) || !oFreePlacements || !oNtQueryInfoThread)
             LOG_WARN("inventory: add-item path incomplete (commit=%d free=%d teb=%d)"
                      " - Add Item will be refused.",
-                     oCommitPlacement ? 1 : 0, oFreePlacements ? 1 : 0,
+                     (oCommitPlacement || oCommitBucket) ? 1 : 0, oFreePlacements ? 1 : 0,
                      oNtQueryInfoThread ? 1 : 0);
 
         if (!g_candLockInit)
@@ -4338,8 +4477,8 @@ namespace trinity::game
                     uintptr_t def = 0;
                     if (!DefForRow(g_invTableGlobal, static_cast<uint16_t>(row), &def)) continue;
                     uint16_t m = 0, d = 0;
-                    Read16(def + kOff_InvDef_MaxSlots, &m);
-                    Read16(def + kOff_InvDef_DefSlots, &d);
+                    Read16(def + InvDefMaxOff(), &m);
+                    Read16(def + InvDefSlotsOff(), &d);
                     s_origTableMax[row] = m;
                     s_origTableDef[row] = d;
                 }
@@ -4362,9 +4501,9 @@ namespace trinity::game
                 // re-writing the same value every 100ms tick churns the table
                 // the transaction validator checksums for no benefit.
                 uint16_t curM = 0;
-                if (Read16(def + kOff_InvDef_MaxSlots, &curM) && curM == finalM)
+                if (Read16(def + InvDefMaxOff(), &curM) && curM == finalM)
                     continue;
-                if (Write16(def + kOff_InvDef_MaxSlots, finalM))
+                if (Write16(def + InvDefMaxOff(), finalM))
                 {
                     any = true;
                     ++rowsWritten;
@@ -4380,8 +4519,8 @@ namespace trinity::game
                 // accepts that expansion.
                 uint16_t finalD = s_origTableDef[row];
                 uint16_t curD = 0;
-                if (Read16(def + kOff_InvDef_DefSlots, &curD) && curD != finalD &&
-                    Write16(def + kOff_InvDef_DefSlots, finalD))
+                if (Read16(def + InvDefSlotsOff(), &curD) && curD != finalD &&
+                    Write16(def + InvDefSlotsOff(), finalD))
                     any = true;
             }
             if (logTable)
@@ -5023,7 +5162,7 @@ namespace trinity::game
                 Read32(table + core::GetTableCountOffset(), &count) && count > 0 && count <= 65536 &&
                 ReadPtr(table + core::GetTableRowsOffset(), &defs) && defs >= kMinPointer &&
                 ReadPtr(defs + core::GetTableRowDefOffset(), &def) && def >= kMinPointer &&
-                ReadPtr(def, &key) && key >= kMinPointer &&
+                ReadPtr(KeyField(defs, 0, def, 0), &key) && key >= kMinPointer &&
                 ReadPtr(key, &text) && text >= kMinPointer &&
                 ReadCString(text, name, sizeof(name)) && strcmp(name, "Kliff") == 0)
             {
@@ -5663,6 +5802,20 @@ namespace trinity::game
                         const uint16_t slotIdx =
                             *reinterpret_cast<uint16_t*>(p + slotIdxOffset);
                         int err2 = 0;
+                        if (tu204 && oCommitBucket)
+                        {
+                            // PE 3840: the game's own per-placement bucket lookup + commit.
+                            uint16_t key = kInvSlot_EmptyType;
+                            const uint16_t* pk = oBucketOfType(reinterpret_cast<void*>(holder), &key,
+                                                               *reinterpret_cast<uint16_t*>(p + 8), 0);
+                            const uintptr_t b = BucketByType(holder, pk ? *pk : kInvSlot_EmptyType);
+                            if (!b) { if (!firstErr2) firstErr2 = -2; continue; }
+                            const uint8_t flag = oCommitFlag(reinterpret_cast<void*>(holder));
+                            oCommitBucket(reinterpret_cast<void*>(b), &err2, reinterpret_cast<void*>(p), slotIdx, flag);
+                            if (err2 == 0) ++committed;
+                            else if (!firstErr2) firstErr2 = err2;
+                            continue;
+                        }
                         if (tu204)
                         {
                             oCommitPlacement4(reinterpret_cast<void*>(holder), &err2,
@@ -6512,8 +6665,8 @@ namespace trinity::game
                 LOG_INFO("inventory: stack-merge not applicable (%s) - using the native add path.",
                          mergeReason);
             }
-            const bool ready = oHolderInsert && oCommitPlacement &&
-                               (core::GetGameVersion().revision < 3400 || oCommitPlacement4) &&
+            const bool ready = oHolderInsert && (oCommitPlacement || oCommitBucket) &&
+                               (core::GetGameVersion().revision < 3400 || oCommitPlacement4 || oCommitBucket) &&
                                oFreePlacements && oNtQueryInfoThread;
             uintptr_t def = 0;
             const bool haveDef = DefForRow(g_itemTableGlobal, typeId, &def);
@@ -8678,8 +8831,12 @@ namespace trinity::game
         // Both lookups open with: mov r11,rsp ; ... ; mov edi,edx ; mov rbx,[rip+table]
         constexpr size_t kOff_Lookup_MovTable = 0x15;
 
-        constexpr uintptr_t kOff_Recipe_Items  = 0x40; // {u16 type, ..., i64 qty @8} stride 0x20
-        constexpr uintptr_t kOff_Recipe_Groups = 0x50; // {u16 group, ..., i64 qty @8} stride 0x18
+        constexpr uintptr_t kOff_Recipe_Items_3663  = 0x40; // {u16 type, ..., i64 qty @8} stride 0x20
+        constexpr uintptr_t kOff_Recipe_Groups_3663 = 0x50; // {u16 group, ..., i64 qty @8} stride 0x18
+        // PE 3840 (live 2026-11-29): the def lost its key (now in the row) - both vectors moved -8;
+        // entry layouts and ItemGroupInfo members (+0x48) unchanged.
+        inline uintptr_t RecipeItemsOff()  { return core::IsStreamedTableLayout() ? 0x38 : kOff_Recipe_Items_3663; }
+        inline uintptr_t RecipeGroupsOff() { return core::IsStreamedTableLayout() ? 0x48 : kOff_Recipe_Groups_3663; }
         constexpr uintptr_t kOff_Group_Members = 0x48; // u16[] + u32 count @+8
 
         using CanCraft_t = uint8_t(__fastcall*)(void*, void*, uint32_t, void*, void*, void*);
@@ -8785,8 +8942,8 @@ namespace trinity::game
 
             uintptr_t list = 0;
             uint32_t  n    = 0;
-            if (ReadPtr(r + kOff_Recipe_Items, &list) && list >= kMinPointer &&
-                Read32(r + kOff_Recipe_Items + 8, &n) && n <= 16)
+            if (ReadPtr(r + RecipeItemsOff(), &list) && list >= kMinPointer &&
+                Read32(r + RecipeItemsOff() + 8, &n) && n <= 16)
             {
                 for (uint32_t i = 0; i < n; ++i)
                 {
@@ -8803,8 +8960,8 @@ namespace trinity::game
             }
 
             list = 0; n = 0;
-            if (ReadPtr(r + kOff_Recipe_Groups, &list) && list >= kMinPointer &&
-                Read32(r + kOff_Recipe_Groups + 8, &n) && n <= 16)
+            if (ReadPtr(r + RecipeGroupsOff(), &list) && list >= kMinPointer &&
+                Read32(r + RecipeGroupsOff() + 8, &n) && n <= 16)
             {
                 for (uint32_t i = 0; i < n; ++i)
                 {
@@ -8852,16 +9009,16 @@ namespace trinity::game
             if (!r) return;
             uintptr_t list = 0;
             uint32_t  n    = 0;
-            if (ReadPtr(r + kOff_Recipe_Items, &list) && list >= kMinPointer &&
-                Read32(r + kOff_Recipe_Items + 8, &n) && n <= 16)
+            if (ReadPtr(r + RecipeItemsOff(), &list) && list >= kMinPointer &&
+                Read32(r + RecipeItemsOff() + 8, &n) && n <= 16)
                 for (uint32_t i = 0; i < n; ++i)
                 {
                     uint16_t t = 0;
                     if (Read16(list + static_cast<uintptr_t>(i) * 0x20, &t) && t != 0xFFFF) out.push_back(t);
                 }
             list = 0; n = 0;
-            if (ReadPtr(r + kOff_Recipe_Groups, &list) && list >= kMinPointer &&
-                Read32(r + kOff_Recipe_Groups + 8, &n) && n <= 16)
+            if (ReadPtr(r + RecipeGroupsOff(), &list) && list >= kMinPointer &&
+                Read32(r + RecipeGroupsOff() + 8, &n) && n <= 16)
                 for (uint32_t i = 0; i < n; ++i)
                 {
                     uint16_t grp = 0;
@@ -9010,10 +9167,11 @@ namespace trinity::game
         // ctx+0x378 and returns true when there is one. The refine screen does
         // not go through the crafting planner, so it gets its own hook; the
         // gear itself (the recipe's base entry) is excluded from top-up/refund.
+        // PE 3840 @ 0x1405A7720: the ctx fields moved +0x20 (recipe +0x378 -> +0x398).
         constexpr const char* kSig_RefineFindRecipe =
             "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 54 41 55 41 56 41 57 "
-            "48 83 EC 20 45 0F B6 E8 48 8B F2 48 8B E9 41 BF FF FF 00 00 66 44 39 B9 78 03 00 00";
-        constexpr uintptr_t kOff_RefineCtx_Recipe = 0x378;
+            "48 83 EC 20 45 0F B6 E8 48 8B F2 48 8B E9 41 BF FF FF 00 00 66 44 39 B9 98 03 00 00";
+        constexpr uintptr_t kOff_RefineCtx_Recipe = 0x398;
         constexpr uintptr_t kOff_RefineItem_Type  = 0x08;
 
         using RefineFind_t = bool(__fastcall*)(uintptr_t ctx, uintptr_t item, uint8_t flag);
@@ -9051,9 +9209,10 @@ namespace trinity::game
         // the node craftable in the same click (live-traced: keys 0x2AB3 Kuku
         // Pot, 0x302 Kuku Cooler). Topping up later (at the material list,
         // 0x141255AC0) left Make greyed until the tree was reopened.
+        // PE 3840 @ 0x1412E10A0 (node +0xDA recipe / +0xDC cant-make unchanged).
         constexpr const char* kSig_KukuNodeSelect =
-            "48 89 5C 24 18 55 56 57 41 56 41 57 48 83 EC 50 4C 8B F2 48 8B F1 45 33 C0 "
-            "48 89 91 A8 02 00 00 48 8B 91 D0 01 00 00";
+            "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 56 41 57 48 83 EC 50 48 8B EA 48 8B F1 45 33 C0 "
+            "48 89 91 A8 02 00 00";
         constexpr uintptr_t kOff_KukuNode_Recipe = 0xDA;
         constexpr uintptr_t kOff_KukuNode_CantMake = 0xDC; // u8, 1 = Make greyed
         using KukuNodeSelect_t = uintptr_t(__fastcall*)(uintptr_t ui, uintptr_t node);

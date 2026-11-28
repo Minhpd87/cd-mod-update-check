@@ -409,7 +409,8 @@ namespace trinity::game
                     return env;
 
                 uintptr_t ws = 0;
-                mem::ReadPtr(env.entity + 0xF70, &ws);
+                // PE 3840: weather state moved +0xF70 -> +0xF48 (see kSig_EnvManager).
+                mem::ReadPtr(env.entity + 0xF48, &ws);
                 if (ws < kMinPointer) return env;
 
                 env.weatherState = ws;

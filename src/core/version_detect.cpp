@@ -129,10 +129,10 @@ namespace trinity::core
 
             // Current-build-only policy: the TU names above describe old layouts;
             // what is shown and supported is the exact PE build.
-            constexpr uint16_t kSupportedRevision = 3663;
+            constexpr uint16_t kSupportedRevision = 3840;
             g_versionInfo.isSupported = (g_versionInfo.revision == kSupportedRevision);
             snprintf(g_versionInfo.displayStr, sizeof(g_versionInfo.displayStr),
-                     g_versionInfo.isSupported ? "Game PE %s (Supported)" : "Game PE %s (Unsupported - built for 3663)",
+                     g_versionInfo.isSupported ? "Game PE %s (Supported)" : "Game PE %s (Unsupported - built for 3840)",
                      g_versionInfo.rawVersionStr);
             LOG_OK("version: %s", g_versionInfo.displayStr);
         }
@@ -249,8 +249,12 @@ namespace trinity::core
     // `mov rcx,[rip+G] ; cmp r8d,[rcx+28h] ; mov rax,[rcx+20h] ; lea rdx,[r8+r8*2] ;
     // def = [rax+rdx*8+8]` (multichangeinfo: 20812 rows, iteminfo: 8379).
     bool IsRowRecordTableLayout() { return GetGameVersion().revision >= 3600; }
-    uintptr_t GetTableCountOffset()  { return IsRowRecordTableLayout() ? 0x28 : 0x08; }
-    uintptr_t GetTableRowsOffset()   { return IsRowRecordTableLayout() ? 0x20 : 0x58; }
-    uintptr_t GetTableRowStride()    { return IsRowRecordTableLayout() ? 0x18 : 0x08; }
-    uintptr_t GetTableRowDefOffset() { return IsRowRecordTableLayout() ? 0x08 : 0x00; }
+    // PE 3840 (static + live 2026-11-28): one generic getter per table,
+    // `getter(table, key)` -> def. count u32 @+0x20, rows @+0x18, stride 0x30,
+    // row +0x08 key string object, row +0x20 def* (iteminfo: 8379 rows, all resident).
+    bool IsStreamedTableLayout()  { return GetGameVersion().revision >= 3800; }
+    uintptr_t GetTableCountOffset()  { return IsStreamedTableLayout() ? 0x20 : IsRowRecordTableLayout() ? 0x28 : 0x08; }
+    uintptr_t GetTableRowsOffset()   { return IsStreamedTableLayout() ? 0x18 : IsRowRecordTableLayout() ? 0x20 : 0x58; }
+    uintptr_t GetTableRowStride()    { return IsStreamedTableLayout() ? 0x30 : IsRowRecordTableLayout() ? 0x18 : 0x08; }
+    uintptr_t GetTableRowDefOffset() { return IsStreamedTableLayout() ? 0x20 : IsRowRecordTableLayout() ? 0x08 : 0x00; }
 }

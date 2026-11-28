@@ -604,8 +604,8 @@ namespace trinity::game
         // [+0x28, base(+0x18)+bonus(+0x20)]. Writing the client entry's rate does
         // not stop the HUD/server drain, so answer the getter itself.
         constexpr const char* kSig_StatValueAt =
-            "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 4D 8B F1 "
-            "49 8B F0 48 8B FA 48 8B D9 E8 ?? ?? ?? ?? 80 78 1A 02";
+            "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 8B FA "
+            "48 8B D9 0F B7 11 4D 8B F1 48 8B 0D ?? ?? ?? ?? 49 8B F0";  // PE 3840 @ 0x1419E7E20
         constexpr int32_t kStatType_Breath = 27;
         using StatValueAt_t = int64_t*(__fastcall*)(uintptr_t entry, int64_t* out, uint64_t now, uint16_t* frac);
         StatValueAt_t oStatValueAt = nullptr;
@@ -1560,6 +1560,7 @@ namespace trinity::game
         DamageDefinition_t g_damageDefinition = nullptr;
         void* g_damageEventTarget = nullptr;
         uintptr_t g_damageBuffVtable = 0;
+        uintptr_t g_damageNoDeadOffset = 0x118; // DamageBuffData no-dead flag (PE 3840: +0x120)
         uintptr_t g_damageEventHpReturn = 0;
         thread_local const damage_policy::ScopedHitContext* g_damageContext = nullptr;
 
@@ -1638,7 +1639,7 @@ namespace trinity::game
             if (definition < kMinPointer || !g_damageBuffVtable ||
                 !ReadPtr(definition, &vtable) || vtable != g_damageBuffVtable ||
                 !Read8(definition + 8, &kind) || kind != 0 ||
-                !Read8(definition + 0x118, &noDead))
+                !Read8(definition + g_damageNoDeadOffset, &noDead))
                 return context;
             // 141FE7E81 tests this exact byte; 7E97..7EC5 caps damage at HP-1000.
             // skill.pabgb Damage_Fixed/NoDead (1011/1012) and UnArmed/NoDead
@@ -1689,7 +1690,17 @@ namespace trinity::game
                 accessor = unique(
                     "40 53 48 83 EC 20 48 8B D9 B8 FF FF 00 00 48 81 C1 EA 00 00 00 66 39 01 74 ?? "
                     "E8 ?? ?? ?? ?? 8B 8B 34 01 00 00 48 03 C9 48 8B 40 20 48 8B 44 C8 08");
-            const uintptr_t factory = unique(kDamageBuffVtableSignature);
+            // PE 3840: the accessor's id->row lookup is an inline table get (cmovne default).
+            if (!accessor)
+                accessor = unique(
+                    "40 53 48 83 EC 20 0F B7 91 EA 00 00 00 48 8B D9 81 FA FF FF 00 00 74 ?? "
+                    "48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 15 ?? ?? ?? ?? 48 85 C0 8B 8B 34 01 00 00");
+            uintptr_t factory = unique(kDamageBuffVtableSignature);
+            // PE 3840: DamageBuffData grew by 8 bytes (state byte +0x90 -> +0x98).
+            if (!factory)
+                factory = unique(
+                    "48 8D 05 ?? ?? ?? ?? 48 89 07 C6 87 98 00 00 00 02 "
+                    "48 89 B7 A0 00 00 00 48 89 B7 A8 00 00 00 48 89 B7 B0 00 00 00");
             const uintptr_t caller = unique(
                 "48 8B 8D ?? 00 00 00 48 89 4C 24 38 48 8D 4C 24 70 "
                 "48 89 4C 24 30 48 89 44 24 28 48 89 74 24 20 4D 8B CF "
@@ -1708,6 +1719,9 @@ namespace trinity::game
             if (!definitionCall) // PE 3663: mov r14,r9 ; mov rcx,r8 ; ... (call still at +13)
                 definitionCall = mem::FindPattern(
                     "4D 8B F1 49 8B C8 45 33 FF 44 89 7D ?? E8 ?? ?? ?? ?? 4C 8B C8 44 38 78 08 4D 0F 45", event);
+            if (!definitionCall) // PE 3840: 3576 shape with a new frame slot (call still at +13)
+                definitionCall = mem::FindPattern(
+                    "4D 8B F0 45 33 FF 44 89 7D ?? 49 8B C8 E8 ?? ?? ?? ?? 4C 8B C0 44 38 78 08 4D 0F 45 C7", event);
             uintptr_t hpCall = mem::FindPattern(
                 "48 8D 45 28 48 89 44 24 50 C6 44 24 48 00 "
                 "0F B6 85 60 09 00 00 88 44 24 40 44 88 64 24 38 44 88 54 24 30 "
@@ -1724,6 +1738,16 @@ namespace trinity::game
                     "0F B7 52 78 48 8B 49 18 E8 ?? ?? ?? ??", event);
                 hpCallOff = 60;
             }
+            if (!hpCall)
+            {
+                // PE 3840: arg slot from rbx again, status id at +0x70.
+                hpCall = mem::FindPattern(
+                    "48 8D 45 ?? 48 89 44 24 50 C6 44 24 48 00 "
+                    "0F B6 85 60 09 00 00 88 44 24 40 44 88 64 24 38 44 88 54 24 30 "
+                    "C6 44 24 28 00 48 89 5C 24 20 4C 8B 85 88 09 00 00 "
+                    "0F B7 52 70 48 8B 49 18 E8 ?? ?? ?? ??", event);
+                hpCallOff = 60;
+            }
             uintptr_t noDead = mem::FindPattern(
                 "48 8B 5D A0 80 BB 18 01 00 00 00 74 3F 48 8B 4D 98 "
                 "48 3B CF 7F 36 48 89 7E 08 48 B8 CF F7 53 E3 A5 9B C4 20", event);
@@ -1731,15 +1755,26 @@ namespace trinity::game
                 noDead = mem::FindPattern(
                     "48 8B 5D A0 80 BB 18 01 00 00 00 74 3F 48 8B 4D ?? "
                     "48 3B CF 7F 36 48 89 7E 08 48 B8 CF F7 53 E3 A5 9B C4 20", event);
+            if (!noDead) // PE 3840: the no-dead flag moved to +0x120
+                noDead = mem::FindPattern(
+                    "48 8B 5D A0 80 BB 20 01 00 00 00 74 ?? 48 8B 4D ?? "
+                    "48 3B CF 7F ?? 48 89 7E 08 48 B8 CF F7 53 E3 A5 9B C4 20", event);
             if (!definitionCall || mem::ResolveCall(definitionCall + 13) != accessor ||
                 !hpCall || mem::ResolveCall(hpCall + hpCallOff) != reinterpret_cast<uintptr_t>(g_damageHookTarget) || !noDead)
                 return false;
             const uintptr_t vtable = mem::ResolveRipAt(factory, 7);
             uintptr_t reader = 0;
             if (!IsDamageBuffVtable(vtable) || !ReadPtr(vtable + 0x50, &reader) ||
-                !DamageImageContains(reader, 0x1E1) || !mem::FindPattern(
-                    "48 8D 97 18 01 00 00 41 B8 01 00 00 00 48 8B CB FF 50 28",
-                    mem::ModuleRegion{reader, 0x1E1}))
+                !DamageImageContains(reader, 0x1E1))
+                return false;
+            // The buff's serialiser reads the no-dead flag; its offset is the field we test per hit.
+            if (mem::FindPattern("48 8D 97 18 01 00 00 41 B8 01 00 00 00 48 8B CB FF 50 28",
+                                 mem::ModuleRegion{reader, 0x1E1}))
+                g_damageNoDeadOffset = 0x118;
+            else if (mem::FindPattern("48 8D 97 20 01 00 00 41 B8 01 00 00 00 48 8B CB FF 50 28",
+                                      mem::ModuleRegion{reader, 0x1E1}))
+                g_damageNoDeadOffset = 0x120; // PE 3840
+            else
                 return false;
 
             // Publish immutable metadata before enabling the detour.
@@ -1796,6 +1831,15 @@ namespace trinity::game
                         "48 8B 0D ?? ?? ?? ?? 41 80 3C 10 00 48 0F 45 0D ?? ?? ?? ?? "
                         "48 8B 09 48 8B 51 08 48 8B 4A 10 66 3B 59 78", dispatcher);
                     if (route) result.statusOffset = 0x78;
+                }
+                if (!route)
+                {
+                    // PE 3840: status id at +0x70 (cmp bx,[rcx+70h]).
+                    route = mem::FindPattern(
+                        "65 48 8B 0C 25 58 00 00 00 48 8B 11 41 B8 ?? ?? ?? ?? "
+                        "48 8B 0D ?? ?? ?? ?? 41 80 3C 10 00 48 0F 45 0D ?? ?? ?? ?? "
+                        "48 8B 09 48 8B 51 08 48 8B 4A 10 66 3B 59 70", dispatcher);
+                    if (route) result.statusOffset = 0x70;
                 }
                 if (!route || !Read32(route + 14, &result.realmOffset) || result.realmOffset > 0x1000)
                     return NativeDamageContract{};
@@ -2030,8 +2074,13 @@ namespace trinity::game
                         // Temporary landing protection right after Sky Arrival or active free flight
                         delta = 0;
                     }
-                    else if (st.noFallDamage && isPlayerTarget && !isEnemyAttacker && sourceCtx == 0 &&
-                             (static_cast<uint8_t>(a8) == 0x13 || static_cast<uint8_t>(a8) == 19 || a6 == 1))
+                    else if (st.noFallDamage && isPlayerTarget && !isEnemyAttacker &&
+                             ((sourceCtx == 0 &&
+                               (static_cast<uint8_t>(a8) == 0x13 || static_cast<uint8_t>(a8) == 19 || a6 == 1)) ||
+                              // PE 3840 (live 2026-11-28, 3 falls vs 4 enemy hits): a fall is sourced
+                              // by the player's own actor with a8=7, a9=10; enemy hits are a8=8.
+                              (core::IsStreamedTableLayout() && static_cast<uint8_t>(a8) == 7 &&
+                               static_cast<uint8_t>(a9) == 10 && a6 == 0)))
                     {
                         // Nullify ONLY fall damage and high landing impact (a8=0x13 / 19), NOT enemy magic or hazards!
                         delta = 0;

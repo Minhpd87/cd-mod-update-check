@@ -53,6 +53,7 @@ namespace trinity::core
     // PE <= 3576: count u32 @+0x08, rows = def*[] @+0x58 (stride 8, def @+0).
     // PE 3663+  : count u32 @+0x28, rows @+0x20, stride 0x18, def* @+0x08.
     bool      IsRowRecordTableLayout();
+    bool      IsStreamedTableLayout();   // PE 3840+: key in the row (+0x08), getter(table, key)
     uintptr_t GetTableCountOffset();
     uintptr_t GetTableRowsOffset();
     uintptr_t GetTableRowStride();

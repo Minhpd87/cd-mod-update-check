@@ -1116,6 +1116,17 @@ namespace trinity::game
         uintptr_t CallTableResolver(TableResolve_t fn, uint32_t key)
         {
             if (!fn) return 0;
+            if (core::IsStreamedTableLayout())
+            {
+                // PE 3840: the per-table getter takes the table object, not &key.
+                using Getter_t = uintptr_t(__fastcall*)(uintptr_t table, uint32_t key);
+                const uintptr_t global = fn == g_sceneResolver ? g_registryGlobal
+                                       : fn == g_lvlResolver   ? g_lvlRegistryGlobal : 0;
+                uintptr_t table = 0;
+                if (!global || !ReadPtr(global, &table) || table < kMinPointer) return 0;
+                __try { return reinterpret_cast<Getter_t>(fn)(table, key); }
+                __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+            }
             __try { return fn(&key, key); }
             __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
         }
@@ -1508,18 +1519,27 @@ namespace trinity::game
                 // which is exactly why this build runs on the game thread.
                 uintptr_t d = CallTableResolver(g_sceneResolver, s);
                 if (d < kMinPointer) continue;
+                // PE 3840 (live 2026-11-28): the string key left the def for the row
+                // (+0x08); def +0 is a u32 id, flags moved -4, node array/count -8.
+                const bool streamed = core::IsStreamedTableLayout();
                 uint32_t nc = 0;
                 uintptr_t na = 0;
-                if (!Read32(d + kOff_SceneDesc_NodeCount, &nc) || nc == 0 || nc > 1000000) continue;
-                if (!ReadPtr(d + kOff_SceneDesc_NodeArray, &na) || na < kMinPointer) continue;
+                if (!Read32(d + (streamed ? 0x58 : kOff_SceneDesc_NodeCount), &nc) || nc == 0 || nc > 1000000) continue;
+                if (!ReadPtr(d + (streamed ? 0x50 : kOff_SceneDesc_NodeArray), &na) || na < kMinPointer) continue;
 
                 uint8_t blocked = 0, useTeleport = 0;
-                Read8(d + kOff_SceneDesc_IsBlocked, &blocked);
-                Read8(d + kOff_SceneDesc_UseTeleport, &useTeleport);
+                Read8(d + (streamed ? 0x08 : kOff_SceneDesc_IsBlocked), &blocked);
+                Read8(d + (streamed ? 0x0C : kOff_SceneDesc_UseTeleport), &useTeleport);
                 if (blocked) continue;
 
                 char sceneKey[96];
-                if (!ReadEngineString(d + kOff_SceneDesc_StringKey, sceneKey, sizeof(sceneKey)))
+                uintptr_t rows = 0;
+                const bool haveKey = streamed
+                    ? (ReadPtr(reg + core::GetTableRowsOffset(), &rows) && rows >= kMinPointer &&
+                       ReadEngineString(rows + static_cast<uintptr_t>(s) * core::GetTableRowStride() + 0x08,
+                                        sceneKey, sizeof(sceneKey)))
+                    : ReadEngineString(d + kOff_SceneDesc_StringKey, sceneKey, sizeof(sceneKey));
+                if (!haveKey)
                     continue; // no key -> can't match the curated table below
 
                 const SceneRule* rule = FindSceneRule(sceneKey);

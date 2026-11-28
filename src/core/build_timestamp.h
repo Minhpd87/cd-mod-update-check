@@ -1,1 +1,2 @@
-#define TRINITY_BUILD_TIME "Nov 14 2026 23:17:44"
+#pragma once
+#define TRINITY_BUILD_TIME "2026-11-29 3840-rc1"

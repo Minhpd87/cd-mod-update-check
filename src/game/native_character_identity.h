@@ -11,6 +11,14 @@ namespace trinity::game
     // Native getter 140383820 reads table+8 count and table+58 row pointers.
     // Read resident data only: calling that getter can trigger lazy-load writes.
     // TU 2.04 (PE rev >= 3400) moved the row's string key from def+8 to def+0.
+    // PE 3840 (live-verified 2026-11-29): the string key moved from the def
+    // into the table row itself (row +0x08 -> string object -> char*).
+    inline uintptr_t KeyField(uintptr_t rows, uint16_t row, uintptr_t def, uintptr_t keyOff)
+    {
+        return core::IsStreamedTableLayout() ? rows + uintptr_t{row} * core::GetTableRowStride() + 0x08
+                                             : def + keyOff;
+    }
+
     inline int ReadNativeCharacterIdentity(uintptr_t owner, uintptr_t tableGlobal, uintptr_t keyOff = 8)
     {
         using namespace trinity::mem;
@@ -28,7 +36,7 @@ namespace trinity::game
             !ReadPtr(table + core::GetTableRowsOffset(), &defs) || !IsValidUserPtr(defs) ||
             !ReadPtr(defs + uintptr_t{row} * core::GetTableRowStride() + core::GetTableRowDefOffset(), &def) ||
             !IsValidUserPtr(def) ||
-            !ReadPtr(def + keyOff, &textObject) || !IsValidUserPtr(textObject) ||
+            !ReadPtr(KeyField(defs, row, def, keyOff), &textObject) || !IsValidUserPtr(textObject) ||
             !ReadPtr(textObject, &text) || !IsValidUserPtr(text)) return -1;
 
         char key[64]{};
@@ -49,7 +57,7 @@ namespace trinity::game
             !ReadPtr(table + core::GetTableRowsOffset(), &current) || current != defs ||
             !ReadPtr(defs + uintptr_t{row} * core::GetTableRowStride() + core::GetTableRowDefOffset(), &current) ||
             current != def ||
-            !ReadPtr(def + keyOff, &current) || current != textObject ||
+            !ReadPtr(KeyField(defs, row, def, keyOff), &current) || current != textObject ||
             !ReadPtr(textObject, &current) || current != text) return -1;
         return identity;
     }
