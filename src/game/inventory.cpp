@@ -345,6 +345,7 @@ namespace trinity::game
         std::atomic<uint64_t> g_inventoryMutation{1};
 
         void EnsureTablesResolved();
+        void EarlySlotTableWorker(); // defined after SetAllTableMaxSlots
 
         bool StringField(uintptr_t fieldAddr, char* out, size_t n);
 
@@ -3782,6 +3783,8 @@ namespace trinity::game
 
         FreeCraftInstall();
         QuickUseInstall();
+        if (core::IsStreamedTableLayout())
+            bg::Spawn([] { EarlySlotTableWorker(); });
         return true;
     }
 
@@ -4458,6 +4461,8 @@ namespace trinity::game
 
         bool SetAllTableMaxSlots(bool enable, uint16_t value)
         {
+            static std::mutex s_tableMutex; // game thread + EarlySlotTableWorker
+            const std::lock_guard<std::mutex> lock(s_tableMutex);
             if (!g_invTableGlobal) return false;
             uintptr_t table = 0;
             if (!ReadPtr(g_invTableGlobal, &table) || table < kMinPointer) return false;
@@ -4528,6 +4533,72 @@ namespace trinity::game
                     rowsWritten, static_cast<unsigned>(count),
                     static_cast<unsigned>(targetM));
             return any;
+        }
+    }
+
+    namespace
+    {
+        // The InventoryInfo table global, once its rows are loaded (the getter
+        // is unnamed on 3840, so it is recognised by its first two row keys).
+        // Quiet: called repeatedly while the game is still starting.
+        uintptr_t LoadedInventoryTable()
+        {
+            if (g_invTableGlobal) return g_invTableGlobal;
+            for (const auto& tn : g_tableNames3663)
+            {
+                char k0[16]{}, k1[16]{};
+                if (RowKeyForIndex(tn.global, 0, k0, sizeof(k0)) && strcmp(k0, "Money") == 0 &&
+                    RowKeyForIndex(tn.global, 1, k1, sizeof(k1)) && strcmp(k1, "Character") == 0)
+                    return tn.global;
+            }
+            return 0;
+        }
+
+        // Every row's def resident: the vanilla values are captured from these.
+        bool AllRowsLoaded(uintptr_t tableGlobal)
+        {
+            uintptr_t table = 0;
+            uint32_t count = 0;
+            if (!ReadPtr(tableGlobal, &table) || table < kMinPointer ||
+                !Read32(table + core::GetTableCountOffset(), &count) || !count || count > 4096)
+                return false;
+            for (uint32_t row = 0; row < count; ++row)
+            {
+                uintptr_t def = 0;
+                if (!DefForRow(tableGlobal, static_cast<uint16_t>(row), &def)) return false;
+            }
+            return true;
+        }
+
+        // A save that loads while the table still says 240 builds the
+        // inventory screen with 240. The game-thread tick only runs once the
+        // character exists - too late - so raise the table's max from startup
+        // until then. Table data only; bags are still handled by the tick.
+        void EarlySlotTableWorker()
+        {
+            bool logged = false;
+            while (!bg::Stopping() && !Player::Ready())
+            {
+                const State& st = State::Get();
+                if (st.invSlotSize)
+                {
+                    const uintptr_t g = LoadedInventoryTable();
+                    if (g && AllRowsLoaded(g) && !bg::Stopping())
+                    {
+                        g_invTableGlobal = g;
+                        const int v = st.invSlotSizeVal < 1 ? 1 : st.invSlotSizeVal > 700 ? 700 : st.invSlotSizeVal;
+                        SetAllTableMaxSlots(true, static_cast<uint16_t>(v));
+                        g_slotApplied = true;
+                        g_slotAppliedVal = v;
+                        if (!logged)
+                        {
+                            logged = true;
+                            LOG_OK("inventory: slot table raised to %d before the world loaded.", v);
+                        }
+                    }
+                }
+                Sleep(100);
+            }
         }
     }
 
@@ -4793,7 +4864,7 @@ namespace trinity::game
                     }
                 }
             }
-            else if (g_slotApplied)
+            else if (!st.invSlotSize && g_slotApplied) // only when switched off, not while the world loads
             {
                 if (Inventory::SetAllSlotSizes(false, 0))
                     g_slotApplied = false;
