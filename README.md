@@ -12,7 +12,7 @@ Only the current game build is supported. Ports to earlier builds are kept as gi
 
 The source in this repository targets **PE 1.0.0.3840**; the menu shows **Game PE 3840 (Supported)**.
 
-> **Download note:** the published release (`v1.4.3-pe3663`) contains binaries for the older **PE 1.0.0.3663** build. For 3840, [build from source](#building-from-source).
+> **Download:** get the 3840 binaries from the [`v1.4.3-pe3840` release](https://github.com/Minhpd87/cd-mod-update-check/releases/tag/v1.4.3-pe3840).
 
 ### What the game update changed
 
