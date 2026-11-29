@@ -1,6 +1,6 @@
-# Trinity — Crimson Desert (PE 1.0.0.3663 port)
+# Trinity — Crimson Desert (PE 1.0.0.3840 port)
 
-Trinity is an in-game DirectX 12 mod menu for **Crimson Desert**, originally created by **XeTrinityz**, with vTweak maintenance by **ReXooGen / Lian**. This repository is a community port of Lian's [Trinity v1.4.3](https://github.com/ReXooGen/Trinity) to the current game build, **PE 1.0.0.3663**, with a few extra features. All credit for the original mod and the earlier work goes to the authors listed under [Credits](#credits--acknowledgments).
+Trinity is an in-game DirectX 12 mod menu for **Crimson Desert**, originally created by **XeTrinityz**, with vTweak maintenance by **ReXooGen / Lian**. This repository is a community port of Lian's [Trinity v1.4.3](https://github.com/ReXooGen/Trinity) to the current game build, **PE 1.0.0.3840**, with a few extra features. All credit for the original mod and the earlier work goes to the authors listed under [Credits](#credits--acknowledgments).
 
 Only the current game build is supported. Ports to earlier builds are kept as git tags (`pe3576`, `pe3663`, `pe3663-2`); upstream releases are tagged `v1.x`.
 
@@ -8,11 +8,53 @@ Only the current game build is supported. Ports to earlier builds are kept as gi
 
 ---
 
-## What's new in this port (PE 1.0.0.3663)
+## PE 1.0.0.3840 update
+
+The source in this repository targets **PE 1.0.0.3840**; the menu shows **Game PE 3840 (Supported)**.
+
+> **Download note:** the published release (`v1.4.3-pe3663`) contains binaries for the older **PE 1.0.0.3663** build. For 3840, [build from source](#building-from-source).
+
+### What the game update changed
+
+| Change in the game | What Trinity does now |
+| :--- | :--- |
+| Data-table lookups are inlined, each table has its own getter, and tables can stream their records | Tables are indexed through the getters and the loader's table names. Layout: row count `+0x20`, rows `+0x18`, stride `0x30`, row key `+0x08`, record pointer `+0x20` |
+| Record fields moved in several tables | Offsets re-derived (for example, bag table default slots `+0x0E`, maximum `+0x12`; crafting-requirement vectors moved by `-8`) |
+| Per-thread "realm" bytes moved from `0x1EB` / `0x1FE` to `0x1FB` / `0x20E` | Updated |
+| Many functions recompiled | Signatures and struct offsets re-derived for player, inventory, crafting, travel, dye, weather and frame timing |
+
+### Fixes
+
+| Problem on 3840 | Cause | Fix |
+| :--- | :--- | :--- |
+| **Fast travel** list and travel broke | The scene record and its lookup changed | New lookup and record layout |
+| **No Fall Damage** did nothing | A fall is now reported with different damage-source arguments | New rule for fall hits; enemy hits are not affected |
+| **Add Item** was refused | The game now commits items per storage bucket | Ported to the per-bucket commit |
+| **Trust Multiplier** did nothing | One of the two trust setters now keeps its values in different registers | Second hook layout added for that setter; gains survive save and reload |
+| **Edit Equipment** stayed on "waiting for your equipment" | The character key is no longer at the start of the character record | Read the key from the table row |
+| **Free Crafting** did not top up materials | Crafting-requirement offsets moved | Updated offsets |
+| **Slot Size** showed 240 after a game restart until the save was reloaded | The limit was raised only after your character existed, which is after the save had already built the bag. It was also put back to 240 whenever no character was loaded | A background task raises the bag table as soon as it is loaded, before the world loads; it is restored only when you turn Slot Size off |
+
+### Tested in game on 3840
+
+God Mode, Easy Parry / Evade, Infinite Stamina, No Fall Damage, One-Hit Kill, fast travel, Game Speed and weather, Instant Greet, Trust Multiplier, No Bounty, Add Item, Free Crafting, Infinite Items, Infinite Quick-Use, Infinite Ammo, Slot Size 700, money with the top-right HUD, Edit Equipment (kept after reload) and dye.
+
+Features not in this list have not been checked on 3840.
+
+### Known limitations
+
+- **A gem removed with Trinity's editor keeps its ability** (for example an Abyss Gear sword skill) until you **reload the save**. Extracting the gem with the **game's own menu** removes the ability immediately. Why: the game takes the old item's effects off the character before applying the new ones, while Trinity only rewrites the socket data. Calling the game's routine for this from Trinity's thread faults, because it needs data that exists only on the game's server threads, so it is not included.
+- **Slot Size:** do not load a save in the first 20 seconds or so after starting the game, or the bag may show the old limit until you reload.
+- Some item icons in the menu are missing.
+- Money: the top-right HUD total updates after one buy or sell (also after a game start or a core reload).
+- Free Crafting: the Kuku Pot tree's "+" badge does not refresh (cosmetic only).
+
+---
+
+## Port features (added for PE 1.0.0.3663, carried forward)
 
 **Game update support**
 - Re-derived signatures and struct layouts for PE 1.0.0.3576 and then PE 1.0.0.3663 (ItemDef layout shift, holder validation, dye-clear signature, storage tables).
-- The menu shows **Game PE 3663 (Supported)** on the supported build.
 - Fixed an overlay freeze at UI scale 1.2: the font atlas exceeded the 16384 px texture limit.
 
 **Hot-reload loader**
@@ -27,7 +69,7 @@ Only the current game build is supported. Ports to earlier builds are kept as gi
 - **Trust Multiplier**: the multiplier is persistent and applies to the client and server copies, so it survives save and reload. **Instant Greet** is included.
 - **Add Item**: items now also reach the crafting copy of the inventory, so they can be used as materials right away.
 - **Money**: menu presets. The top-right HUD total follows changes after one buy or sell in a shop (the HUD keeps its own total).
-- **Slot Size**: sizes up to 700. Turning it off restores the bag expansions you bought.
+- **Slot Size**: sizes up to 700, applied from game start. Turning it off restores the bag expansions you bought.
 - **Teleport to waypoint**: accounts for the floating world origin.
 
 ---
@@ -290,7 +332,7 @@ Trinity is fully open-source under the MIT license. We gratefully acknowledge al
 - **lucasfelipe24** — TU 2.04.02 compatibility (PR #2): re-derived signatures, ItemDef/table re-layouts, the native add-item recipe, the trust component poll, pak manifest parsing, and the 2.04 revision gate ([PR #2](https://github.com/ReXooGen/Trinity/pull/2))
 - **patoangolano** — TU 2.03.02 fork research ([trinity-crimson-desert-mounts](https://github.com/patoangolano/trinity-crimson-desert-mounts)); the swapchain-recreation crash fix in `6d81c98` is ported from their overlay work
 - **ReXooGen / Lian** — Additional vTweak features, localization, maintenance, and the 3446 live-validation + repair pass on top of PR #2 ([https://github.com/ReXooGen/Trinity](https://github.com/ReXooGen/Trinity))
-- **Minhpd87** — PE 1.0.0.3576 / 3663 port, hot-reload loader, Free Crafting, Infinite Quick-Use / Items / Ammo, underwater breath (this repository)
+- **Minhpd87** — PE 1.0.0.3576 / 3663 / 3840 port, hot-reload loader, Free Crafting, Infinite Quick-Use / Items / Ammo, underwater breath (this repository)
 
 ---
 *Crimson Desert is a trademark of Pearl Abyss. This project is open-source under the MIT license and intended solely for single-player modding and educational purposes.*
