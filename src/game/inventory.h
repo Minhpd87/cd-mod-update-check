@@ -210,6 +210,30 @@ namespace trinity::game
         static int ConsolidateMoney();
         static int ConsolidateAllItems();
 
+        // Splits every oversized stack in the bag (more than the item's own
+        // stack max, money excepted) into normal-size stacks. Queued: runs on
+        // the game thread on the next tick. Only splits a stack when the bag
+        // has room for all of its pieces, so nothing can be lost.
+        static void TidyStacks();
+        // Result of the last TidyStacks run: pieces moved (-1 = not run yet).
+        static int TidyResult();
+        // Live progress: pieces done / total, stop reason of the last run
+        // (0 finished, 1 bag full, 2 add failed), serial bumps when a run ends.
+        struct TidyState { bool active; int done; int total; int stop; int serial; };
+        static TidyState TidyStatus();
+        // Oversized stacks in the bag right now (money excepted) and the extra
+        // bag-screen slots they cost. Refreshed every ~2 s on the game thread.
+        static int OversizedStacks(int* extraSlots = nullptr);
+        // "Arrow 343 (+3), Abyss Artifact 46 (+4)" - the stacks counted above.
+        static void OversizedList(char* out, size_t n);
+        // Storages holding more stacks than their normal (vanilla) cap,
+        // "Name held/normal, ..." - refreshed by SetAllSlotSizes.
+        static void OverCapList(char* out, size_t n);
+        // The bag's real stack count and cap (0/0 until counted).
+        // freeSlots = empty rows the game has allocated for the bag, capped by
+        // cap - used: new stacks can only go into those.
+        static void BagUsage(int* used, int* cap, int* freeSlots = nullptr);
+
         // --- Sealed Abyss Artifact Smart Management (1..150) ----------------
         struct SealedArtifactStatus
         {

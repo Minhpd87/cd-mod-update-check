@@ -1,2 +1,2 @@
 #pragma once
-#define TRINITY_BUILD_TIME "2026-11-29 3840-test12"
+#define TRINITY_BUILD_TIME "2026-11-30 3850-rc1"

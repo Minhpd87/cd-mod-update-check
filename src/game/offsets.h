@@ -736,6 +736,14 @@ namespace trinity::game
     // TU 2.02.00 verified (unique @ 0x1420801E0): prologue + bucket-loop head.
     // It is the only function in the image writing +0x16, +0x1A and +0x14 in
     // sequence; exactly 2 E8 callers image-wide (0x140b3f50d, 0x142a8e384).
+    // PE 1.0.0.3850 (unique @ 0x14DEC59E8, live-caught 2026-11-30): inside the
+    // bag's item-placement routine (0x14DEC59D0). When the target row index is
+    // >= the row list size it grows the list to (index/100+1)*100, capped by a
+    // global max (dword, 1460 rows), via Resize(bucket, rows) = the E8 at +51
+    // (0x148E14E10). Trinity calls the same Resize when its own adds find no
+    // empty row. +7: `mov r9d, [rip+disp]` (the max-rows global).
+    inline constexpr const char* kSig_BagRowsGrowCall =
+        "66 44 39 49 08 7F ?? 44 8B 0D ?? ?? ?? ?? B8 1F 85 EB 51 F7 EF C1 FA 05 89 D0 FF C2 C1 E8 1F 01 D0 6B C8 64 44 39 C9 66 44 0F 4C C9 48 89 F1 41 0F BF D1 E8";
     inline constexpr const char* kSig_InvSetExpandSlots =
         
         "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 41 18 41 0F B7 F1 8B 49 20 48 8B FA";

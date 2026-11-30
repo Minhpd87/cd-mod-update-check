@@ -2144,6 +2144,21 @@ namespace trinity::gui
         State& st = State::Get();
         ui::Begin();
 
+        // Oversized stacks: say so once each time this page is opened.
+        int overExtra = 0;
+        const int overStacks = game::Inventory::OversizedStacks(&overExtra);
+        {
+            static ULONGLONG s_lastShown = 0;
+            const ULONGLONG nowT = GetTickCount64();
+            if (nowT - s_lastShown > 1000 && overStacks > 0)
+            {
+                char list[200] = "";
+                game::Inventory::OversizedList(list, sizeof(list));
+                ui::ToastFor(5000, LOC("Tidy needed (+%d bag slots): %s"), overExtra, list);
+            }
+            s_lastShown = nowT;
+        }
+
         ui::Submenu(LOC("Money & Currency"), "invmoney", LOC("Directly add money, pouches, chests, or custom currency."));
         ui::Submenu(LOC("Abyss Items & Artifacts"), "invabyss", LOC("Quickly spawn Abyss Artifacts, Sealed Artifacts, Seeds, and Cells."));
         ui::Submenu(LOC("Add Item"), "invadd", LOC("Add any item in the game to your inventory."));
@@ -2151,14 +2166,83 @@ namespace trinity::gui
         ui::Submenu(LOC("Item Editor"), "invedit", LOC("Browse and edit what you're carrying."));
 
         bool changed = false;
+        char slotDesc[640];
+        {
+            char over[320] = "";
+            game::Inventory::OverCapList(over, sizeof(over));
+            if (over[0])
+                snprintf(slotDesc, sizeof(slotDesc), "%s%s %s. %s",
+                         LOC("Raises every storage up to this many slots. Turning it off puts each back to normal, but never below what it holds."),
+                         LOC("Over-full (items/slots):"), over,
+                         LOC("The game refuses new items there until you move or use a few."));
+            else
+                snprintf(slotDesc, sizeof(slotDesc), "%s",
+                         LOC("Raises every storage up to this many slots. Turning it off puts each back to normal, but never below what it holds."));
+        }
         if (ui::ToggleInt(LOC("Slot Size"), &st.invSlotSize, &st.invSlotSizeVal,
-                          1, 700, 10, 700,
-                          LOC("Sets every storage's slot count up to 700 safely directly in RAM.")))
+                          1, 700, 10, 700, slotDesc))
         {
             changed = true;
             // Apply immediately - no 1s tick wait. Live, no save reload.
             game::Inventory::SetAllSlotSizes(st.invSlotSize != 0, st.invSlotSizeVal);
         }
+        const auto tidy = game::Inventory::TidyStatus();
+        {
+            // One toast when a run ends.
+            static int s_seenSerial = -1;
+            if (s_seenSerial < 0) s_seenSerial = tidy.serial;
+            if (tidy.serial != s_seenSerial)
+            {
+                s_seenSerial = tidy.serial;
+                if (tidy.stop == 0)
+                    ui::ToastFor(5000, LOC("Tidy finished - %d normal-size stack(s) split off."), tidy.done);
+                else if (tidy.stop == 1)
+                    ui::ToastFor(5000, LOC("Tidy stopped - no free room in the bag after %d of %d. Store or use a few items, then run it again."), tidy.done, tidy.total);
+                else
+                    ui::ToastFor(5000, LOC("Tidy stopped after %d of %d - see Trinity.log."), tidy.done, tidy.total);
+            }
+        }
+        char tidyLabel[96];
+        if (tidy.active)
+            snprintf(tidyLabel, sizeof(tidyLabel), "%s  (%d / %d)", LOC("Tidying..."), tidy.done, tidy.total);
+        else if (overStacks > 0)
+            snprintf(tidyLabel, sizeof(tidyLabel), "%s  (%d to fix, +%d slots)", LOC("Tidy Oversized Stacks"), overStacks, overExtra);
+        else
+            snprintf(tidyLabel, sizeof(tidyLabel), "%s  (%s)", LOC("Tidy Oversized Stacks"), LOC("nothing to fix"));
+        char tidyDesc[512];
+        {
+            char list[200] = "";
+            game::Inventory::OversizedList(list, sizeof(list));
+            int bagUsed = 0, bagCap = 0, bagFree = 0;
+            game::Inventory::BagUsage(&bagUsed, &bagCap, &bagFree);
+            // Red warning (after '\x01') when Tidy cannot do the whole job.
+            char bagLine[240] = "";
+            const int freeSlots = bagFree > 0 ? bagFree : 0;
+            if (bagCap > 0 && bagUsed > bagCap)
+                snprintf(bagLine, sizeof(bagLine), "\x01%s", LOC("Tidy will NOT work: your bag holds more stacks than it has slots, so new items are refused too. Turn Slot Size on first, then run Tidy."));
+            else if (bagCap > 0 && overStacks > 0 && freeSlots == 0)
+                snprintf(bagLine, sizeof(bagLine), "\x01%s", LOC("Tidy will NOT work: the bag has no free slot. Store or use a few items first, then run Tidy."));
+            else if (bagCap > 0 && overStacks > 0 && freeSlots < overExtra)
+            {
+                char w[200];
+                snprintf(w, sizeof(w), LOC("Tidy can only do %d of %d: the bag has %d free row(s). Store or use a few items first to tidy everything."),
+                         freeSlots, overExtra, freeSlots);
+                snprintf(bagLine, sizeof(bagLine), "\x01%s", w);
+            }
+            if (overStacks > 0)
+                snprintf(tidyDesc, sizeof(tidyDesc), LOC("To tidy (+%d bag slots): %s. Splits each into normal-size stacks; money stays in one slot. %s"),
+                         overExtra, list, bagLine);
+            else
+                snprintf(tidyDesc, sizeof(tidyDesc), LOC("Nothing oversized right now. Splits stacks above the game's normal size into normal stacks; money stays in one slot.%s"),
+                         bagLine);
+        }
+        if (ui::Option(tidyLabel, tidyDesc))
+        {
+            if (!tidy.active) game::Inventory::TidyStacks();
+        }
+        if (ui::Toggle(LOC("Money In One Slot"), &st.moneyOneStack,
+                       LOC("Counts all your copper as one bag slot instead of one per 1000 silver. Only changes copper's stack limit; Max Stack Size leaves copper to this option.")))
+            changed = true;
         if (ui::Toggle(LOC("Max Stack Size"), &st.invStackSize,
                        LOC("Enables universal stack limits and automatically merges all duplicate items into 1 slot.")))
             changed = true;

@@ -86,6 +86,8 @@ namespace trinity::ui
     // They outlive the menu: call DrawToasts() every frame regardless of
     // menuOpen, and include ToastsActive() in the render gate.
     void Toast(const char* fmt, ...);
+    // Same, but stays up for `lifeMs` (e.g. a notice the user needs time to read).
+    void ToastFor(unsigned lifeMs, const char* fmt, ...);
     void DrawToasts();
     bool ToastsActive();
 

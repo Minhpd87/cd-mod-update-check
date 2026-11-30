@@ -129,10 +129,10 @@ namespace trinity::core
 
             // Current-build-only policy: the TU names above describe old layouts;
             // what is shown and supported is the exact PE build.
-            constexpr uint16_t kSupportedRevision = 3840;
+            constexpr uint16_t kSupportedRevision = 3850;
             g_versionInfo.isSupported = (g_versionInfo.revision == kSupportedRevision);
             snprintf(g_versionInfo.displayStr, sizeof(g_versionInfo.displayStr),
-                     g_versionInfo.isSupported ? "Game PE %s (Supported)" : "Game PE %s (Unsupported - built for 3840)",
+                     g_versionInfo.isSupported ? "Game PE %s (Supported)" : "Game PE %s (Unsupported - built for 3850)",
                      g_versionInfo.rawVersionStr);
             LOG_OK("version: %s", g_versionInfo.displayStr);
         }

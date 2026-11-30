@@ -118,6 +118,10 @@ namespace trinity::game
         CommitPlacement_t oCommitPlacement = nullptr;
         CommitPlacement4_t oCommitPlacement4 = nullptr;
         FreePlacements_t  oFreePlacements  = nullptr;
+        // Bag row list Resize(bucket, rows) - the game's own grow (kSig_BagRowsGrowCall).
+        using RowsResize_t = bool(__fastcall*)(void* bucket, int32_t rows);
+        RowsResize_t      oRowsResize      = nullptr;
+        uintptr_t         g_rowsMaxGlobal  = 0;   // dword: most rows a list may have (1460)
         ItemValueDtor_t   oItemValueDtor   = nullptr;
         void*          g_qtyTarget   = nullptr;
         void*          g_insTarget   = nullptr;
@@ -245,6 +249,28 @@ namespace trinity::game
             return path;
         }
 
+        // Vanilla InventoryInfo max per storage type, kept on disk: after a
+        // hot reload the live table still holds the raised values, and
+        // reading those as "vanilla" made turning Slot Size off land on the
+        // raised cap (live-caught 2026-11-30: bag normal read as 307, not 159).
+        // Written once, the first time a type is seen; never overwritten.
+        // Last cap Trinity itself wrote per storage type: an expansion that
+        // only reproduces it is ours, never a bought one.
+        uint16_t g_ourCapByType[64] = {};
+
+        uint16_t VanillaTableMax(uint32_t row, uint16_t live)
+        {
+            char key[16];
+            sprintf_s(key, "max%u", row);
+            const UINT v = GetPrivateProfileIntA("vanilla", key, 0, SlotExpandPath());
+            if (v > 0 && v <= 0xFFFF) return static_cast<uint16_t>(v);
+            if (live == 0) return 0;
+            char val[16];
+            sprintf_s(val, "%u", static_cast<unsigned>(live));
+            WritePrivateProfileStringA("vanilla", key, val, SlotExpandPath());
+            return live;
+        }
+
         uint16_t PersistedExpand(uint16_t type)
         {
             char key[16];
@@ -275,8 +301,22 @@ namespace trinity::game
             }
             const uint16_t vanillaLimit = (m > d) ? static_cast<uint16_t>(m - d) : 0;
             const uint16_t have = PersistedExpand(type);
-            if (observed <= have) return have;
+            // Expansions are per character (camp: +100 per stage; one save
+            // had 100, another 400), so a valid observed value is returned
+            // as-is - the file only keeps the highest one as a fallback for
+            // buckets never seen with a real value.
+            if (observed == 0) return have;
             if (observed > 700 || observed > vanillaLimit) return have;
+            // Our own raise (default + expansion == the Slot Size value) is
+            // not a bought expansion (Housing rows allow up to 990, so the
+            // vanilla-limit test alone let 690 through for type 14).
+            {
+                const State& st = State::Get();
+                if (st.invSlotSize && d + observed == st.invSlotSizeVal) return have;
+                if (observed + d == 700) return have;
+                if (type < 64 && g_ourCapByType[type] && observed + d == g_ourCapByType[type]) return have;
+            }
+            if (observed <= have) return observed;
             char key[16], val[16];
             sprintf_s(key, "type%u", static_cast<unsigned>(type));
             sprintf_s(val, "%u", static_cast<unsigned>(observed));
@@ -311,6 +351,25 @@ namespace trinity::game
                 g_origBucketCap.push_back({ bucket, type, RecordExpand(type, orig) });
             LeaveCriticalSection(&g_capLock);
         }
+
+        // Slot Size raises every storage (user decision 2026-11-30). Turning
+        // it off puts each back to its normal cap but never below what it
+        // holds (ApplySlotCapToHolder). Kept as one switch point in case a
+        // storage ever has to be left out.
+        bool SlotSizeRaisesType(uint16_t t)
+        {
+            return t != kInvSlot_EmptyType;
+        }
+
+        // Highest cap any live bucket of a storage type needs to hold what it
+        // already holds (max over both holders); keeps the InventoryInfo max
+        // column from dropping below contents. Game thread only.
+        constexpr uint16_t kMaxStorageTypes = 64;
+        uint16_t g_typeNeedCap[kMaxStorageTypes] = {};
+        // "Name held/normal" list of storages holding more than their normal
+        // (vanilla) cap - shown in red under Slot Size.
+        std::mutex g_overCapMutex;
+        char g_overCapList[320] = "";
 
         // Refresh-or-insert for the expansion-setter hook: the engine just
         // told us this storage's TRUE vanilla expansion, which beats whatever
@@ -2800,6 +2859,14 @@ namespace trinity::game
                 const State& st = State::Get();
                 if (st.invSlotSize && Player::Ready() && !g_commitActive.load(std::memory_order_acquire))
                 {
+                    if (!SlotSizeRaisesType(type))
+                    {
+                        // Not ours to raise: let the engine's value stand
+                        // (the tick only lifts it if it is below contents).
+                        const uintptr_t bucket = BucketByType(reinterpret_cast<uintptr_t>(holder), type);
+                        if (bucket) UpsertOrigExpand(bucket, type, count);
+                        return;
+                    }
                     uint16_t expand = 0;
                     uint16_t defSlots = 0;
                     if (OverrideExpandForType(type, st.invSlotSizeVal, &expand, &defSlots))
@@ -3111,6 +3178,14 @@ namespace trinity::game
                         {
                             const uint8_t* str = fn + j + 7 + *reinterpret_cast<const int32_t*>(fn + j + 3);
                             ReadCString(reinterpret_cast<uintptr_t>(str), out, n);
+                            // PE 3850: a stray E8 byte inside another instruction (WantedInfo's
+                            // getter +0x29) lands in junk with a lea r8 to garbage. Only a real
+                            // table name (letters, digits, '_') counts; keep looking otherwise.
+                            bool ident = out[0] != 0;
+                            for (const char* c = out; *c && ident; ++c)
+                                ident = (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') ||
+                                        (*c >= '0' && *c <= '9') || *c == '_';
+                            if (!ident) out[0] = 0;
                             break;
                         }
                     }
@@ -3566,6 +3641,25 @@ namespace trinity::game
                 break;
             }
         }
+        {
+            const uintptr_t m = mem::FindPattern(kSig_BagRowsGrowCall);
+            const size_t matches = m ? mem::CountMatches(kSig_BagRowsGrowCall, 2) : 0;
+            uint32_t rel = 0, disp = 0;
+            uint8_t pro[4] = {};
+            if (m && matches == 1 && Read32(m + 52, &rel) && Read32(m + 10, &disp))
+            {
+                const uintptr_t t = m + 56 + static_cast<intptr_t>(static_cast<int32_t>(rel));
+                if (mem::ReadBytes(t, pro, sizeof(pro)) && pro[0] == 0x48 && pro[1] == 0x89)
+                {
+                    oRowsResize = reinterpret_cast<RowsResize_t>(t);
+                    g_rowsMaxGlobal = m + 14 + static_cast<intptr_t>(static_cast<int32_t>(disp));
+                    LOG_OK("inventory: bag row grow resolved at %p (max-rows global %p)",
+                           reinterpret_cast<void*>(t), reinterpret_cast<void*>(g_rowsMaxGlobal));
+                }
+            }
+            if (!oRowsResize)
+                LOG_WARN("inventory: bag row grow not found (matches=%zu) - Trinity adds stop at the bag's allocated rows.", matches);
+        }
         if (!oItemValueCtor)
         {
             LOG("inventory: using synthetic TrItemValue constructor for cross-version compatibility.");
@@ -3788,11 +3882,15 @@ namespace trinity::game
         return true;
     }
 
+    extern int64_t g_moneyOrigMax;
+    static void ApplyMoneyOneStack(bool enable);
+
     void Inventory::Remove()
     {
         // Leave the tables as vanilla found them on unload, same as World does
         // for Game Speed.
         if (g_stackApplied) { SetAllMaxStackSizes(false, 0); g_stackApplied = false; }
+        if (g_moneyOrigMax) ApplyMoneyOneStack(false);
         if (g_slotApplied)  { SetAllSlotSizes(false, 0);     g_slotApplied  = false; }
         FreeCraftRemove();
         QuickUseRemove();
@@ -4133,6 +4231,13 @@ namespace trinity::game
             // triggers server validation Error 298648703 when receiving quest rewards.
             const bool isStackable = (g_origMaxStack[row] > 1) || (g_origApplyCap[row] == 1);
             if (!isStackable) continue;
+            // Copper's stack max belongs to "Money In One Slot" on current builds.
+            if (core::GetGameVersion().revision >= 3800)
+            {
+                char mk[32]{};
+                if (KeyForType(static_cast<uint16_t>(row), mk, sizeof(mk)) && _stricmp(mk, "Money_Copper") == 0)
+                    continue;
+            }
 
             if (enable)
             {
@@ -4330,37 +4435,70 @@ namespace trinity::game
 
     namespace
     {
-        // Apply (enable=true) or restore (enable=false) the slot cap on every
-        // bucket of one holder, by driving the game's OWN expansion setter
-        // (kSig_InvSetExpandSlots) rather than writing the cap field. The cap
-        // is a derived cache of the expansion count, so poking it is undone by
-        // the next expansion sync or slot-expansion buff; the setter maintains
-        // every dependent field together. See offsets.h.
-        //
-        // Shared by both the client and server-authority holders, same
-        // dual-write reasoning as the quantity editor: driving only one side
-        // risks the per-frame reconcile fighting it back (unconfirmed for this
-        // field specifically - needs live verification - but matching the
-        // established pattern is the safe default).
-        //
-        // IDEMPOTENT, and called every tick rather than on change: loading a
-        // save frees every bucket and constructs new ones at vanilla caps, so
-        // an apply that only ran when the toggle changed silently stopped
-        // working after the first load (LIVE-CONFIRMED 2026-07-15: worked on
-        // first load, dead on every reload). The same rebuild-from-underneath
-        // happens whenever a slot-expansion buff recomputes the cap. So rather
-        // than trying to detect a rebuild, every bucket whose cap already
-        // matches the target is skipped and the rest are re-driven - which
-        // self-heals both cases for one u16 read per bucket per frame.
-        //
+        // Stacks a bucket holds: filled rows, or the used counter if higher.
+        uint16_t BucketHeld(uintptr_t bucket)
+        {
+            uint16_t used = 0;
+            Read16(bucket + kOff_InvBucket_UsedSlots, &used);
+            uintptr_t slots  = 0;
+            uint16_t  scount = 0;
+            uint16_t  occ    = 0;
+            if (ReadPtr(bucket + kOff_InvBucket_Slots, &slots) && slots >= kMinPointer &&
+                Read16(bucket + kOff_InvBucket_Count, &scount) && scount <= 4096)
+            {
+                for (uint16_t i = 0; i < scount; ++i)
+                {
+                    const uintptr_t slot = slots + static_cast<uintptr_t>(i) * SlotStride();
+                    uint16_t tid = 0;
+                    int64_t  qty = 0;
+                    if (!Read16(slot + kOff_InvSlot_TypeId, &tid)) break;
+                    if (tid == kInvSlot_EmptyType || tid == 0) continue;
+                    if (!Read64(slot + kOff_InvSlot_Quantity, &qty) || qty <= 0) continue;
+                    ++occ;
+                }
+            }
+            return occ > used ? occ : used;
+        }
+
+        // Built by ApplySlotCapToHolder during one SetAllSlotSizes pass,
+        // published at its end (g_typeNeedCap / g_overCapList).
+        uint16_t    g_needBuild[kMaxStorageTypes] = {};
+        // Slot Size off: only lift caps that are below what a storage holds
+        // (e.g. a save loaded over-full), never lower anything.
+        bool        g_slotRaiseOnly = false;
+        uint64_t    g_overSeen = 0;
+        std::string g_overBuild;
+
+        void NoteNeed(uint16_t type, uint16_t cap)
+        {
+            if (type < kMaxStorageTypes && cap > g_needBuild[type]) g_needBuild[type] = cap;
+        }
+
+        void NoteOverCap(uint16_t type, uint16_t held, uint16_t normal)
+        {
+            if (type >= 64 || (g_overSeen & (1ull << type))) return;
+            g_overSeen |= 1ull << type;
+            char name[48] = "";
+            if (type == 1) strcpy_s(name, "Bag");
+            else if (!RowKeyForIndex(g_invTableGlobal, type, name, sizeof(name)))
+                sprintf_s(name, "storage %u", static_cast<unsigned>(type));
+            char item[96];
+            sprintf_s(item, "%s%s %u/%u", g_overBuild.empty() ? "" : ", ", name,
+                      static_cast<unsigned>(held), static_cast<unsigned>(normal));
+            g_overBuild += item;
+        }
+
+        // Drives one holder's storage caps.
+        //  - Slot Size on, bag/warehouse type: cap = target (never below contents).
+        //  - Everything else (other storages while on, every storage while
+        //    off): back to the normal cap (vanilla default + bought
+        //    expansion), never below what the storage holds. A cap above
+        //    normal is only lowered when it is one we set (700, the Slot Size
+        //    value, or a captured bucket) - a cap the game set itself stays.
         // Must run on the game thread (Tick() does).
-        // NOTE: We do NOT mutate the InventoryInfo table (_defaultSlotCount /
-        // _maxSlotCount). The slot-size feature works purely by driving the
-        // engine's OWN expansion setter (kSig_InvSetExpandSlots). Mutating the
-        // table was what made OverrideExpandForType compute expand=0 (defSlots
-        // was already set to targetSlots, so targetSlots-defSlots==0), which
-        // locked every row past row 2 behind padlocks and caused the server
-        // Free-Space Gate to reject all vendor purchases. See XeTrinityz-reference.
+        // NOTE: the InventoryInfo default column is never changed; the extra
+        // slots go into the engine's own expansion setter (kSig_InvSetExpandSlots)
+        // - see SetAllTableMaxSlots for why.
         bool ApplySlotCapToHolder(uintptr_t holder, bool enable, uint16_t value)
         {
             if (!HolderLooksValid(holder)) return false;
@@ -4369,6 +4507,7 @@ namespace trinity::game
             if (!ReadPtr(holder + kOff_InvHolder_Buckets, &buckets)) return false;
             if (!Read32(holder + kOff_InvHolder_Count, &bcount) || bcount == 0 || bcount > 4096) return false;
 
+            const State& st = State::Get();
             bool any = false;
             for (uint32_t b = 0; b < bcount; ++b)
             {
@@ -4381,75 +4520,124 @@ namespace trinity::game
                 uint16_t type = 0;
                 if (!Read16(bucket + kOff_InvBucket_Type, &type) || type == kInvSlot_EmptyType) continue;
 
+                const uint16_t held = BucketHeld(bucket);
+                uint16_t cap = 0;
+                if (!Read16(bucket + kOff_InvBucket_MaxSlots, &cap)) continue;
+
                 uint16_t expand = 0;
                 uint16_t defSlots = 0;
-                if (enable)
+                if (enable && SlotSizeRaisesType(type))
                 {
                     // `value` is a target CAP but the setter takes an EXPANSION,
                     // and the resulting cap is _defaultSlotCount + expansion.
-                    // Each storage has its own default, so convert per bucket.
                     if (!OverrideExpandForType(type, value, &expand, &defSlots))
                     {
-                        // No InventoryInfo row for this bucket type (e.g. Materials,
-                        // Provisions, or other category-specific buckets). Compute
-                        // defSlots directly from the bucket's CURRENT live state:
-                        //   defSlots = cap - currentExpand
-                        // In vanilla: currentExpand = 0 so defSlots = cap (correct).
-                        // After our first apply: currentExpand = value - defSlots,
-                        // so this stays self-consistent across ticks.
-                        uint16_t curCap = 0, curExpand = 0;
-                        if (!Read16(bucket + kOff_InvBucket_MaxSlots, &curCap)) continue;
+                        // No InventoryInfo row: derive the default from the live bucket.
+                        uint16_t curExpand = 0;
                         Read16(bucket + kOff_InvBucket_ExpandSlots, &curExpand);
-                        defSlots = (curCap >= curExpand) ? static_cast<uint16_t>(curCap - curExpand) : 0;
+                        defSlots = (cap >= curExpand) ? static_cast<uint16_t>(cap - curExpand) : 0;
                         uint16_t targetCap = static_cast<uint16_t>(value);
                         if (targetCap > 700) targetCap = 700;
                         expand   = (static_cast<int>(targetCap) > defSlots)
                                    ? static_cast<uint16_t>(targetCap - defSlots) : 0;
                     }
+                    if (defSlots + expand < held) expand = static_cast<uint16_t>(held - defSlots);
 
-                    // Already where we want it - skip, this is the steady state.
-                    uint16_t cap = 0;
-                    if (Read16(bucket + kOff_InvBucket_MaxSlots, &cap) &&
-                        cap == static_cast<uint16_t>(defSlots + expand))
+                    // This save's own expansion, read before Trinity's first
+                    // write (idempotent; a value that is ours is rejected).
+                    CaptureOrigExpandOnce(bucket, type);
+                    // Normal size of this storage on this save.
+                    uint16_t d = 0, m = 0;
+                    if (StorageSlotsForType(type, &d, &m))
                     {
-                        any = true;
-                        continue;
+                        if (g_tableMaxCaptured && type < g_origTableDef.size()) { d = g_origTableDef[type]; m = g_origTableMax[type]; }
+                        uint16_t e = 0;
+                        if (!FindOrigBucketCap(bucket, type, &e)) e = PersistedExpand(type);
+                        const uint16_t lim = m > d ? static_cast<uint16_t>(m - d) : 0;
+                        if (e > lim) e = lim;
+                        // Never below the storage's own game size (a fully
+                        // upgraded camp storage is 1000 > Slot Size 700).
+                        const uint16_t normalCap = static_cast<uint16_t>(d + e);
+                        if (normalCap > defSlots + expand && normalCap >= defSlots)
+                            expand = static_cast<uint16_t>(normalCap - defSlots);
                     }
 
-                    // Capture BEFORE the first write. On a rebuild the fresh
-                    // bucket carries the save's true expansion again, and
-                    // hkSetExpandSlots refreshes the entry whenever the engine
-                    // re-stamps its own value.
+                    NoteNeed(type, static_cast<uint16_t>(defSlots + expand));
+                    if (cap == static_cast<uint16_t>(defSlots + expand))
+                    {
+                        any = true; // steady state
+                        continue;
+                    }
+                    // Capture BEFORE the first write (see hkSetExpandSlots).
                     CaptureOrigExpandOnce(bucket, type);
-                }
-                else if (!FindOrigBucketCap(bucket, type, &expand))
-                {
-                    continue; // never touched this bucket - leave it alone
                 }
                 else
                 {
-                    uint16_t maxS = 0;
-                    if (!StorageSlotsForType(type, &defSlots, &maxS))
+                    uint16_t d = 0, m = 0;
+                    if (!StorageSlotsForType(type, &d, &m)) continue; // no row: not ours
+                    if (g_tableMaxCaptured && type < g_origTableDef.size()) { d = g_origTableDef[type]; m = g_origTableMax[type]; }
+                    uint16_t e = 0;
+                    const bool captured = FindOrigBucketCap(bucket, type, &e);
+                    if (!captured) e = PersistedExpand(type);
+                    const uint16_t lim = m > d ? static_cast<uint16_t>(m - d) : 0;
+                    if (e > lim) e = lim;
+                    const uint16_t normal = static_cast<uint16_t>(d + e);
+                    // Over normal: keep room for what it holds, rounded up to
+                    // a ten (38 -> 40, user request 2026-11-30).
+                    const uint16_t want = held > normal
+                        ? static_cast<uint16_t>(((held + 9) / 10) * 10) : normal;
+
+                    if (cap == want) { NoteNeed(type, want); continue; }
+                    if (g_slotRaiseOnly)
                     {
-                        uint16_t curCap = 0;
-                        Read16(bucket + kOff_InvBucket_MaxSlots, &curCap);
-                        defSlots = (curCap >= expand) ? static_cast<uint16_t>(curCap - expand) : 0;
+                        NoteNeed(type, cap > want ? cap : want);
+                        if (cap >= held) continue;
+                        const uint16_t lift = static_cast<uint16_t>(((held + 9) / 10) * 10);
+                        NoteNeed(type, lift);
+                        defSlots = d;
+                        expand   = static_cast<uint16_t>(lift > d ? lift - d : 0);
+                        LOG("inventory: over-full storage type%u %u -> %u (holds %u, Slot Size off, holder=%p)",
+                            static_cast<unsigned>(type), static_cast<unsigned>(cap),
+                            static_cast<unsigned>(lift), static_cast<unsigned>(held),
+                            reinterpret_cast<void*>(holder));
+                        goto write_cap;
+                    }
+                    {
+                    // Switching off brings EVERY cap above normal back down
+                    // (never below contents): the bag expansion is shared
+                    // between saves, so a cap set on one save (350) showed up
+                    // on another (live-caught 2026-11-30) and must not stick.
+                    (void)captured; (void)st;
+                    NoteNeed(type, want);
+                    defSlots = d;
+                    expand   = static_cast<uint16_t>(want - d);
+                    LOG("inventory: slot cap type%u %u -> %u (holds %u, normal %u, holder=%p)",
+                        static_cast<unsigned>(type), static_cast<unsigned>(cap),
+                        static_cast<unsigned>(want), static_cast<unsigned>(held),
+                        static_cast<unsigned>(normal), reinterpret_cast<void*>(holder));
                     }
                 }
 
+            write_cap:
+                // Before the setter: its hook records expansions, and this one is ours.
+                if (type < 64) g_ourCapByType[type] = static_cast<uint16_t>(defSlots + expand);
                 int err = 0;
                 if (oSetExpandSlots20202)
                     oSetExpandSlots20202(reinterpret_cast<void*>(holder), &err, type, expand);
                 else if (oSetExpandSlots)
                     oSetExpandSlots(reinterpret_cast<void*>(holder), &err, nullptr, type, expand);
 
-                // Guarantee maxSlots and expandSlots are updated on ALL buckets
-                // (including Food/Provisions, Materials, Crafting which have no InventoryInfo row)
+                // Keep the bucket fields consistent even if the setter refused.
                 Write16(bucket + kOff_InvBucket_ExpandSlots, expand);
                 Write16(bucket + kOff_InvBucket_DeltaRaw, expand);
                 Write16(bucket + kOff_InvBucket_DeltaClamped, expand);
                 Write16(bucket + kOff_InvBucket_MaxSlots, static_cast<uint16_t>(defSlots + expand));
                 any = true;
+                {
+                    uint16_t capNow = 0;
+                    if (Read16(bucket + kOff_InvBucket_MaxSlots, &capNow) && held > capNow)
+                        NoteOverCap(type, held, capNow);
+                }
                 if (type == 1)
                     LOG("inventory: slot cap type1 -> cap=%u (engineSetter=%d err=%d holder=%p)",
                         static_cast<unsigned>(defSlots + expand),
@@ -4484,7 +4672,7 @@ namespace trinity::game
                     uint16_t m = 0, d = 0;
                     Read16(def + InvDefMaxOff(), &m);
                     Read16(def + InvDefSlotsOff(), &d);
-                    s_origTableMax[row] = m;
+                    s_origTableMax[row] = VanillaTableMax(row, m);
                     s_origTableDef[row] = d;
                 }
                 s_tableMaxCaptured = true;
@@ -4501,7 +4689,11 @@ namespace trinity::game
             {
                 uintptr_t def = 0;
                 if (!DefForRow(g_invTableGlobal, static_cast<uint16_t>(row), &def)) continue;
-                const uint16_t finalM = enable ? ((targetM > s_origTableMax[row]) ? targetM : s_origTableMax[row]) : s_origTableMax[row];
+                // Only the bag / warehouse rows are raised; every row keeps
+                // room for what its storage already holds (never below contents).
+                uint16_t finalM = s_origTableMax[row];
+                if (enable && SlotSizeRaisesType(static_cast<uint16_t>(row)) && targetM > finalM) finalM = targetM;
+                if (row < kMaxStorageTypes && g_typeNeedCap[row] > finalM) finalM = g_typeNeedCap[row];
                 // Skip rows already at the target (mul0/Trinity b12b614 pattern):
                 // re-writing the same value every 100ms tick churns the table
                 // the transaction validator checksums for no benefit.
@@ -4610,8 +4802,23 @@ namespace trinity::game
 
         bool any = false;
         if (SetAllTableMaxSlots(enable, v)) any = true; // Sets InventoryInfo table denominator so UI renders 700!
-        if (ApplySlotCapToHolder(CurrentHolder(), enable, v)) any = true;
-        if (ApplySlotCapToHolder(ServerHolder(), enable, v))  any = true;
+        memset(g_needBuild, 0, sizeof(g_needBuild));
+        g_overSeen = 0;
+        g_overBuild.clear();
+        const uintptr_t ch = CurrentHolder();
+        const uintptr_t sh = ServerHolder();
+        if (ApplySlotCapToHolder(ch, enable, v)) any = true;
+        if (sh != ch && ApplySlotCapToHolder(sh, enable, v)) any = true;
+        if (HolderLooksValid(ch))
+        {
+            memcpy(g_typeNeedCap, g_needBuild, sizeof(g_typeNeedCap));
+            {
+                std::lock_guard<std::mutex> lk(g_overCapMutex);
+                strncpy_s(g_overCapList, g_overBuild.c_str(), _TRUNCATE);
+            }
+            // Second pass: table rows follow what the storages now need.
+            SetAllTableMaxSlots(enable, v);
+        }
 
         // Restores are one-shot: once every live bucket has been put back,
         // the captures have served their purpose, and holding them would only
@@ -4767,6 +4974,28 @@ namespace trinity::game
         __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 
+    // "Money In One Slot" (PE 3850, live 2026-11-30): copper's stack max
+    // (100000) makes the bag screen count a big balance as one tile per 1000
+    // silver. The option owns copper's max: it captures the vanilla value
+    // itself and Max Stack Size skips the copper row, so the two never
+    // capture or restore each other's value.
+    constexpr int64_t kMoneyOneStackMax = 999999999999LL;
+    int64_t g_moneyOrigMax = 0; // vanilla copper max, 0 = not captured
+
+    static void ApplyMoneyOneStack(bool enable)
+    {
+        const uint16_t moneyTid = Inventory::FindTypeIdByKey("Money_Copper");
+        uintptr_t moneyDef = 0;
+        int64_t curMax = 0;
+        if (!moneyTid || !DefForRow(g_itemTableGlobal, moneyTid, &moneyDef) ||
+            !Read64(moneyDef + kOff_ItemDef_MaxStackCount, &curMax)) return;
+        if (!g_moneyOrigMax)
+            // A core reload finds it already raised: the vanilla value is 100000 (PE 3850).
+            g_moneyOrigMax = (curMax == kMoneyOneStackMax || curMax < 1) ? 100000 : curMax;
+        const int64_t want = enable ? kMoneyOneStackMax : g_moneyOrigMax;
+        if (curMax != want) Write64(moneyDef + kOff_ItemDef_MaxStackCount, static_cast<uint64_t>(want));
+    }
+
     static void InventoryTickRepair()
     {
         __try
@@ -4782,6 +5011,15 @@ namespace trinity::game
                     s_lastRepair = now;
                     RepairInventorySlice();
                     // Keep Money_Copper's max stack count raised and cap flag neutral so money never splits or drops (TU <= 1.18 only)
+                    if (core::GetGameVersion().revision >= 3800)
+                    {
+                        static ULONGLONG lastMoneyMax = 0;
+                        if (now - lastMoneyMax >= 2000)
+                        {
+                            lastMoneyMax = now;
+                            ApplyMoneyOneStack(State::Get().moneyOneStack);
+                        }
+                    }
                     if (core::GetGameVersion().revision < 2625)
                     {
                         static ULONGLONG lastLegacyMoney = 0;
@@ -4868,6 +5106,20 @@ namespace trinity::game
             {
                 if (Inventory::SetAllSlotSizes(false, 0))
                     g_slotApplied = false;
+            }
+            else if (!st.invSlotSize && Player::Ready() && !g_commitActive.load(std::memory_order_acquire))
+            {
+                // Off: a storage must never sit below what it holds (a save
+                // loaded over-full refuses pick-ups). Lift only, every 2 s.
+                static ULONGLONG s_lastLift = 0;
+                const ULONGLONG now = GetTickCount64();
+                if (now - s_lastLift >= 2000)
+                {
+                    s_lastLift = now;
+                    g_slotRaiseOnly = true;
+                    Inventory::SetAllSlotSizes(false, 0);
+                    g_slotRaiseOnly = false;
+                }
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -5808,7 +6060,7 @@ namespace trinity::game
             if (Read16(bucket + kOff_InvBucket_UsedSlots, &used) &&
                 Read16(bucket + kOff_InvBucket_MaxSlots, &maxS))
             {
-                if (used >= maxS)
+                if (used >= maxS && State::Get().invSlotSize)
                 {
                     const uint16_t targetCap = (used + 64 > 700) ? 700 : static_cast<uint16_t>(used + 64);
                     ApplySlotCapToHolder(holder, true, targetCap);
@@ -6144,6 +6396,64 @@ namespace trinity::game
                 return false;
             *outSlots = slots;
             return true;
+        }
+
+        uintptr_t PackBucketOf(uintptr_t holder)
+        {
+            if (holder < kMinPointer) return 0;
+            uintptr_t cb = 0; uint32_t bn = 0;
+            if (!ReadPtr(holder + kOff_InvHolder_Buckets, &cb) || cb < kMinPointer ||
+                !Read32(holder + kOff_InvHolder_Count, &bn) || !bn || bn > 4096) return 0;
+            for (uint32_t i = 0; i < bn; ++i)
+            {
+                uintptr_t b = 0; uint16_t t = 0;
+                if (!ReadPtr(cb + static_cast<uintptr_t>(i) * 8, &b) || b < kMinPointer) continue;
+                if (Read16(b + kOff_InvBucket_Type, &t) && t == 1) return b;
+            }
+            return 0;
+        }
+
+        // Most rows the game lets a list grow to (1460 on PE 3850).
+        uint32_t MaxBagRows()
+        {
+            uint32_t v = 0;
+            if (g_rowsMaxGlobal && Read32(g_rowsMaxGlobal, &v) && v >= 100 && v <= 10000) return v;
+            return 1460;
+        }
+
+        // Grow the bag's row list the game's own way, exactly as its placement
+        // routine does on a pick-up (live-caught 2026-11-30: 300 -> 400 on the
+        // 301st stack, both holders). Every type-1 list we know - client,
+        // save copy, crafting mirror - gets the same size so the parallel
+        // copies still line up row for row. Game thread only.
+        bool GrowBagRows(uint32_t wantRows)
+        {
+            if (!oRowsResize) return false;
+            const uint32_t maxRows = MaxBagRows();
+            wantRows = ((wantRows + 99) / 100) * 100;
+            if (wantRows > maxRows) wantRows = maxRows;
+            const uintptr_t cands[3] = { PackBucketOf(CurrentHolder()), PackBucketOf(ServerHolder()),
+                                         g_mirrorBucket.load(std::memory_order_acquire) };
+            int grown = 0, failed = 0;
+            for (int i = 0; i < 3; ++i)
+            {
+                const uintptr_t b = cands[i];
+                if (b < kMinPointer) continue;
+                bool dup = false;
+                for (int j = 0; j < i; ++j) if (cands[j] == b) dup = true;
+                if (dup) continue;
+                uint16_t t = 0; uint32_t size = 0;
+                if (!Read16(b + kOff_InvBucket_Type, &t) || t != 1 || !Read32(b + kOff_InvBucket_Count, &size)) continue;
+                if (size >= wantRows) continue;
+                __try { oRowsResize(reinterpret_cast<void*>(b), static_cast<int32_t>(wantRows)); }
+                __except (EXCEPTION_EXECUTE_HANDLER) { ++failed; continue; }
+                uint32_t after = 0;
+                if (Read32(b + kOff_InvBucket_Count, &after) && after >= wantRows) ++grown;
+                else ++failed;
+                LOG("inventory: bag rows %u -> %u (bucket %p)", size, after, reinterpret_cast<void*>(b));
+            }
+            if (grown) InvalidatePackCopies();
+            return grown > 0 && failed == 0;
         }
 
         // Rows written to the client while no mirror was resolvable. Flushed
@@ -6536,6 +6846,15 @@ namespace trinity::game
                 !Read16(pack + kOff_InvBucket_Count, &count) || !count)
             { *reason = "no pack slots"; return false; }
 
+            // A new stack needs a slot under the pack's cap: rows past it are
+            // drawn behind the padlocks and leave the bag over-full.
+            {
+                uint16_t usedNow = 0, capNow = 0;
+                if (Read16(pack + kOff_InvBucket_UsedSlots, &usedNow) &&
+                    Read16(pack + kOff_InvBucket_MaxSlots, &capNow) && capNow && usedNow >= capNow)
+                { *reason = "bag full"; return false; }
+            }
+
             // 2) first free row (empty marker: inst == -1)
             const uintptr_t stride = SlotStride();
             int freeIdx = -1;
@@ -6547,6 +6866,14 @@ namespace trinity::game
                     !Read16(s + kOff_InvSlot_TypeId, &tid)) continue;
                 if (inst == 0xFFFFFFFFFFFFFFFF || tid == 0 || tid == kInvSlot_EmptyType)
                 { freeIdx = i; break; }
+            }
+            if (freeIdx < 0 && count < MaxBagRows() && GrowBagRows(static_cast<uint32_t>(count) + 1))
+            {
+                // The list moved: re-read it; the first new row is free.
+                const uint16_t oldCount = count;
+                if (ReadPtr(pack + kOff_InvBucket_Slots, &slots) && slots >= kMinPointer &&
+                    Read16(pack + kOff_InvBucket_Count, &count) && count > oldCount)
+                    freeIdx = oldCount;
             }
             if (freeIdx < 0) { *reason = "no free slot"; return false; }
 
@@ -6589,9 +6916,10 @@ namespace trinity::game
             return true;
         }
 
-        bool TryStackMerge(uint16_t typeId, int64_t qty, const char** reason)
+        bool TryStackMerge(uint16_t typeId, int64_t qty, int64_t lim, int64_t* merged, const char** reason)
         {
             *reason = "";
+            *merged = 0;
             const uintptr_t clientH = CurrentHolder();
             if (clientH < kMinPointer) { *reason = "no client holder"; return false; }
             uintptr_t cb = 0; uint32_t bn = 0;
@@ -6611,7 +6939,8 @@ namespace trinity::game
                 !Read16(pack + kOff_InvBucket_Count, &count) || !count)
             { *reason = "no pack slots"; return false; }
 
-            // find an existing stack of this type
+            // find an existing stack of this type that still has room
+            // (lim 0 = no stack limit, e.g. money)
             int idx = -1; int64_t curQty = 0;
             const uintptr_t stride = SlotStride();
             for (uint16_t i = 0; i < count; ++i)
@@ -6620,9 +6949,11 @@ namespace trinity::game
                 uint16_t tid = 0; int64_t q = 0;
                 if (!Read16(s + kOff_InvSlot_TypeId, &tid) || tid != typeId) continue;
                 if (!Read64(s + kOff_InvSlot_Quantity, reinterpret_cast<uint64_t*>(&q)) || q <= 0) continue;
+                if (lim > 0 && q >= lim) continue;
                 idx = i; curQty = q; break;
             }
-            if (idx < 0) { *reason = "no existing stack of this item"; return false; }
+            if (idx < 0) { *reason = lim > 0 ? "no stack of this item with room" : "no existing stack of this item"; return false; }
+            if (lim > 0 && qty > lim - curQty) qty = lim - curQty;
 
             // find the mirror (validated save-copy walk first, bounded scan
             // second) - identical rules to the background scan
@@ -6707,6 +7038,7 @@ namespace trinity::game
             // Propagate the full row into EVERY parallel pack copy, then
             // bump the client quantity (copies get the same bumped row).
             Write64(clientSlot + kOff_InvSlot_Quantity, static_cast<uint64_t>(curQty + qty));
+            *merged = qty;
             int copies = 0;
             SyncMirrorRowAt(slots, count, static_cast<uint16_t>(idx), &copies);
             const int64_t newClient = curQty + qty;
@@ -6721,21 +7053,40 @@ namespace trinity::game
             return true;
         }
 
-        bool CommitAdd(uint16_t typeId, int64_t qty)
+        // The item's own stack max, or 0 for "no limit" (money, or a def we
+        // cannot read). Read live, so Stack Size (when on) is honoured.
+        int64_t AddStackLimit(uint16_t typeId)
         {
-            // Stack-merge fast path: if this item already exists as a stack,
-            // bump the quantity in both copies - the proven live path.
+            static std::atomic<uint16_t> s_money{ 0 };
+            uint16_t money = s_money.load();
+            if (!money) { money = Inventory::FindTypeIdByKey("Money_Copper"); s_money.store(money); }
+            if (typeId == money) return 0;
+            uintptr_t def = 0;
+            int64_t m = 0;
+            if (!DefForRow(g_itemTableGlobal, typeId, &def) || !Read64(def + kOff_ItemDef_MaxStackCount, &m)) return 0;
+            return (m >= 1 && m < 1000000000000LL) ? m : 0;
+        }
+
+        // Adds at most one stack's worth; *added = units actually placed.
+        bool CommitAddOne(uint16_t typeId, int64_t qty, int64_t lim, int64_t* added)
+        {
+            *added = 0;
+            // Stack-merge fast path: if this item already exists as a stack
+            // with room, bump the quantity in both copies - the proven live path.
             {
                 const char* mergeReason = "";
-                if (TryStackMerge(typeId, qty, &mergeReason))
+                int64_t merged = 0;
+                if (TryStackMerge(typeId, qty, lim, &merged, &mergeReason))
                 {
-                    g_addState.store(static_cast<int>(Inventory::AddState::Added), std::memory_order_release);
+                    *added = merged;
                     RefreshImpl(true);
                     return true;
                 }
                 LOG_INFO("inventory: stack-merge not applicable (%s) - using the native add path.",
                          mergeReason);
             }
+            if (lim > 0 && qty > lim) qty = lim; // a new stack never exceeds the item's stack max
+            const int64_t requested = qty;
             const bool ready = oHolderInsert && (oCommitPlacement || oCommitBucket) &&
                                (core::GetGameVersion().revision < 3400 || oCommitPlacement4 || oCommitBucket) &&
                                oFreePlacements && oNtQueryInfoThread;
@@ -6763,6 +7114,8 @@ namespace trinity::game
             {
                 qty = 1;
             }
+            // Gear keeps its old one-per-request behaviour: the whole request is done.
+            const int64_t credit = IsWearableGear(itemKey) ? requested : qty;
 
             // Instance ID allocation
             uintptr_t authorityH = (serverH && serverH != clientH) ? serverH : clientH;
@@ -6812,10 +7165,21 @@ namespace trinity::game
                 const char* appendReason = "";
                 if (def && DirectSlotAppend(typeId, qty, id, def, &appendReason))
                 {
-                    g_addState.store(static_cast<int>(Inventory::AddState::Added), std::memory_order_release);
+                    *added = credit;
                     RefreshImpl(true);
                     return true;
                 }
+                if (strcmp(appendReason, "bag full") == 0)
+                {
+                    LOG_WARN("inventory: add %u - bag is full, nothing more added.", typeId);
+                    return false;
+                }
+                // PE 3850 (live 2026-11-30): with the pack's row array full the native
+                // path below reported "Added" 1455 times while nothing reached the bag
+                // (ghost holder, see above). Fail honestly instead.
+                LOG_WARN("inventory: add %u - %s; not using the native add path (it cannot reach the bag on this build).",
+                         typeId, appendReason);
+                return false;
                 LOG_INFO("inventory: direct-append not applicable (%s) - trying the native add path.",
                          appendReason);
             }
@@ -6913,6 +7277,7 @@ namespace trinity::game
                     static_cast<unsigned long long>(id), okServer ? 1 : 0, okClient ? 1 : 0);
                 // Force a refresh from the game thread - Player::Ready() should be
                 // true here since we just ran engine code successfully.
+                *added = credit;
                 RefreshImpl(true);
                 return true;
             }
@@ -6931,6 +7296,30 @@ namespace trinity::game
                          reinterpret_cast<void*>(clientH), reinterpret_cast<void*>(serverH));
             }
             return false;
+        }
+
+        // Splits a request into normal-size stacks: fills stacks that have room
+        // first, then opens new ones of at most the item's stack max. Stops when
+        // the bag is full (or after kMaxNewStacks) rather than overfilling it.
+        bool CommitAdd(uint16_t typeId, int64_t qty)
+        {
+            constexpr int kMaxNewStacks = 64;
+            const int64_t lim = AddStackLimit(typeId);
+            int64_t left = qty, total = 0;
+            for (int step = 0; left > 0 && step < kMaxNewStacks; ++step)
+            {
+                int64_t added = 0;
+                if (!CommitAddOne(typeId, left, lim, &added) || added <= 0) break;
+                left -= added;
+                total += added;
+            }
+            if (total > 0 && left > 0)
+                LOG_WARN("inventory: add %u - placed %lld of %lld (stack max %lld); the rest did not fit.",
+                         typeId, static_cast<long long>(total), static_cast<long long>(qty),
+                         static_cast<long long>(lim));
+            if (total > 0)
+                g_addState.store(static_cast<int>(Inventory::AddState::Added), std::memory_order_release);
+            return total > 0;
         }
 
         uintptr_t FindSlotByInstanceHelper(uintptr_t holder, int64_t targetInstId)
@@ -7004,9 +7393,200 @@ namespace trinity::game
                 g_bulkActive.store(false, std::memory_order_release); // done; counts latch
         }
 
+        // --- Tidy Oversized Stacks: one piece per step, with progress -------
+        // Each step moves ONE normal-size piece off an oversized stack: the
+        // stack is lowered by the piece, then the piece is added back through
+        // CommitAdd (fills a partial stack, else opens a new one). If the add
+        // fails the stack is put back, so an interrupted tidy never loses items.
+        std::atomic<bool> g_tidyRequested{false};
+        std::atomic<bool> g_tidyActive{false};
+        std::atomic<int>  g_tidyDone{0};
+        std::atomic<int>  g_tidyTotal{0};
+        std::atomic<int>  g_tidyResult{-1};   // pieces moved by the last finished run
+        std::atomic<int>  g_tidyStop{0};      // 0 finished, 1 bag full, 2 add failed
+        std::atomic<int>  g_tidySerial{0};    // bumps when a run ends
+
+        // The pack bucket + its slot array (client holder), or false.
+        bool TidyPack(uintptr_t* pack, uintptr_t* slots, uint16_t* count)
+        {
+            const uintptr_t clientH = CurrentHolder();
+            uintptr_t cb = 0; uint32_t bn = 0;
+            if (clientH < kMinPointer || !ReadPtr(clientH + kOff_InvHolder_Buckets, &cb) || cb < kMinPointer ||
+                !Read32(clientH + kOff_InvHolder_Count, &bn) || !bn || bn > 4096) return false;
+            for (uint32_t i = 0; i < bn; ++i)
+            {
+                uintptr_t b = 0; uint16_t t = 0;
+                if (!ReadPtr(cb + static_cast<uintptr_t>(i) * 8, &b) || b < kMinPointer ||
+                    !Read16(b + kOff_InvBucket_Type, &t) || t != 1) continue;
+                if (!ReadPtr(b + kOff_InvBucket_Slots, slots) || *slots < kMinPointer ||
+                    !Read16(b + kOff_InvBucket_Count, count) || !*count) return false;
+                *pack = b;
+                return true;
+            }
+            return false;
+        }
+
+        void TidyFinish(int stop)
+        {
+            g_tidyStop.store(stop, std::memory_order_release);
+            g_tidyResult.store(g_tidyDone.load(std::memory_order_acquire), std::memory_order_release);
+            g_tidyActive.store(false, std::memory_order_release);
+            g_tidySerial.fetch_add(1, std::memory_order_acq_rel);
+            g_inventoryMutation.fetch_add(1, std::memory_order_release);
+            LOG("inventory: tidy %s - %d of %d piece(s) moved.",
+                stop == 0 ? "finished" : stop == 1 ? "stopped (bag full)" : "stopped (add failed)",
+                g_tidyDone.load(), g_tidyTotal.load());
+            RefreshImpl(true);
+        }
+
+        void TidyStart()
+        {
+            uintptr_t pack = 0, slots = 0; uint16_t count = 0;
+            if (!TidyPack(&pack, &slots, &count)) return;
+            int total = 0;
+            const uintptr_t stride = SlotStride();
+            for (uint16_t i = 0; i < count; ++i)
+            {
+                const uintptr_t s = slots + static_cast<uintptr_t>(i) * stride;
+                uint16_t tid = 0; int64_t q = 0;
+                if (!Read16(s + kOff_InvSlot_TypeId, &tid) || tid == 0 || tid == kInvSlot_EmptyType) continue;
+                if (!Read64(s + kOff_InvSlot_Quantity, reinterpret_cast<uint64_t*>(&q)) || q <= 0) continue;
+                const int64_t lim = AddStackLimit(tid);
+                if (lim > 0 && q > lim) total += static_cast<int>((q - 1) / lim);
+            }
+            g_tidyDone.store(0, std::memory_order_release);
+            g_tidyTotal.store(total, std::memory_order_release);
+            g_tidyActive.store(true, std::memory_order_release);
+            if (!total) TidyFinish(0);
+        }
+
+        // Game thread, paced by the caller.
+        void TidyStep()
+        {
+            uintptr_t pack = 0, slots = 0; uint16_t count = 0;
+            if (!TidyPack(&pack, &slots, &count)) { TidyFinish(2); return; }
+            const uintptr_t stride = SlotStride();
+            for (uint16_t i = 0; i < count; ++i)
+            {
+                const uintptr_t s = slots + static_cast<uintptr_t>(i) * stride;
+                uint16_t tid = 0; int64_t q = 0;
+                if (!Read16(s + kOff_InvSlot_TypeId, &tid) || tid == 0 || tid == kInvSlot_EmptyType) continue;
+                if (!Read64(s + kOff_InvSlot_Quantity, reinterpret_cast<uint64_t*>(&q)) || q <= 0) continue;
+                const int64_t lim = AddStackLimit(tid); // 0 for money / unreadable
+                if (lim <= 0 || q <= lim) continue;
+
+                const int64_t piece = (q - lim) < lim ? (q - lim) : lim;
+                if (!Write64(s + kOff_InvSlot_Quantity, static_cast<uint64_t>(q - piece))) { TidyFinish(2); return; }
+                SyncMirrorRowAt(slots, count, i);
+                if (CommitAdd(tid, piece))
+                {
+                    if (g_tidyDone.fetch_add(1, std::memory_order_acq_rel) + 1 > g_tidyTotal.load() + 2)
+                        TidyFinish(2); // safety: never run past the plan
+                    return;
+                }
+                // Not placed (no free room): put the piece back on its stack.
+                Write64(s + kOff_InvSlot_Quantity, static_cast<uint64_t>(q));
+                SyncMirrorRowAt(slots, count, i);
+                TidyFinish(1);
+                return;
+            }
+            TidyFinish(0);
+        }
+
+        std::atomic<int> g_oversizedStacks{0};
+        std::atomic<int> g_oversizedExtra{0};
+        std::mutex       g_oversizedMutex;
+        char             g_oversizedList[200] = "";
+        std::atomic<int> g_bagUsed{0};
+        std::atomic<int> g_bagCap{0};
+        std::atomic<int> g_bagFree{0};
+
+        // Game thread, read-only: counts pack stacks above their stack max.
+        void CountOversized()
+        {
+            const uintptr_t clientH = CurrentHolder();
+            uintptr_t cb = 0; uint32_t bn = 0;
+            if (clientH < kMinPointer || !ReadPtr(clientH + kOff_InvHolder_Buckets, &cb) || cb < kMinPointer ||
+                !Read32(clientH + kOff_InvHolder_Count, &bn) || !bn || bn > 4096) return;
+            for (uint32_t b = 0; b < bn; ++b)
+            {
+                uintptr_t pack = 0; uint16_t t = 0;
+                if (!ReadPtr(cb + static_cast<uintptr_t>(b) * 8, &pack) || pack < kMinPointer ||
+                    !Read16(pack + kOff_InvBucket_Type, &t) || t != 1) continue;
+                uintptr_t slots = 0; uint16_t count = 0;
+                if (!ReadPtr(pack + kOff_InvBucket_Slots, &slots) || slots < kMinPointer ||
+                    !Read16(pack + kOff_InvBucket_Count, &count) || !count) return;
+                {
+                    uint16_t u = 0, c = 0;
+                    if (Read16(pack + kOff_InvBucket_UsedSlots, &u) && Read16(pack + kOff_InvBucket_MaxSlots, &c))
+                    {
+                        g_bagUsed.store(u, std::memory_order_release);
+                        g_bagCap.store(c, std::memory_order_release);
+                    }
+                }
+                int stacks = 0; int64_t extra = 0;
+                char list[200] = "";
+                const uintptr_t stride = SlotStride();
+                int emptyRows = 0;
+                for (uint16_t i = 0; i < count; ++i)
+                {
+                    const uintptr_t s = slots + static_cast<uintptr_t>(i) * stride;
+                    uint16_t tid = 0; int64_t q = 0;
+                    {
+                        uint64_t inst = 0; uint16_t et = 0;
+                        if (Read64(s + kOff_ItemVal_InstanceId, &inst) && Read16(s + kOff_InvSlot_TypeId, &et) &&
+                            (inst == 0xFFFFFFFFFFFFFFFF || et == 0 || et == kInvSlot_EmptyType)) ++emptyRows;
+                    }
+                    if (!Read16(s + kOff_InvSlot_TypeId, &tid) || tid == 0 || tid == kInvSlot_EmptyType) continue;
+                    if (!Read64(s + kOff_InvSlot_Quantity, reinterpret_cast<uint64_t*>(&q)) || q <= 0) continue;
+                    const int64_t lim = AddStackLimit(tid);
+                    if (lim <= 0 || q <= lim) continue;
+                    ++stacks;
+                    extra += (q - 1) / lim; // tiles beyond the first
+                    char nm[48] = "";
+                    if (!DisplayNameForType(tid, nm, sizeof(nm))) snprintf(nm, sizeof(nm), "Item #%u", tid);
+                    char part[96];
+                    snprintf(part, sizeof(part), "%s%s %lld (+%lld)", list[0] ? ", " : "", nm,
+                             static_cast<long long>(q), static_cast<long long>((q - 1) / lim));
+                    if (strlen(list) + strlen(part) < sizeof(list) - 4) strcat_s(list, part);
+                    else if (!strstr(list, "...")) strcat_s(list, ", ...");
+                }
+                {
+                    std::lock_guard<std::mutex> lk(g_oversizedMutex);
+                    strcpy_s(g_oversizedList, list);
+                }
+                {
+                    const int capFree = g_bagCap.load() - g_bagUsed.load();
+                    // Rows the game can still add count as room (GrowBagRows).
+                    const int rowRoom = emptyRows + (oRowsResize && MaxBagRows() > count
+                                                     ? static_cast<int>(MaxBagRows() - count) : 0);
+                    g_bagFree.store(capFree < rowRoom ? capFree : rowRoom, std::memory_order_release);
+                }
+                g_oversizedStacks.store(stacks, std::memory_order_release);
+                g_oversizedExtra.store(static_cast<int>(extra > 100000 ? 100000 : extra), std::memory_order_release);
+                return;
+            }
+        }
+
         // Runs on the GAME thread, from Tick().
         void RunPendingAdd()
         {
+            if (g_tidyRequested.exchange(false, std::memory_order_acq_rel) &&
+                !g_tidyActive.load(std::memory_order_acquire))
+                TidyStart();
+            if (g_tidyActive.load(std::memory_order_acquire))
+            {
+                // ~25 pieces a second: quick, but the progress is visible.
+                static ULONGLONG s_lastTidy = 0;
+                const ULONGLONG nowT = GetTickCount64();
+                if (nowT - s_lastTidy >= 40) { s_lastTidy = nowT; TidyStep(); }
+            }
+            {
+                static ULONGLONG s_lastCount = 0;
+                const ULONGLONG nowC = GetTickCount64();
+                if (nowC - s_lastCount >= 2000) { s_lastCount = nowC; CountOversized(); }
+            }
+
             std::vector<AddRequest> toProcess;
             {
                 std::lock_guard<std::mutex> lk(g_singleAddMutex);
@@ -7961,6 +8541,54 @@ namespace trinity::game
         cleanHolderDuplicates(ServerHolder());
 
         return duplicateSlotsFound;
+    }
+
+    void Inventory::TidyStacks()
+    {
+        g_tidyRequested.store(true, std::memory_order_release);
+    }
+
+    int Inventory::TidyResult()
+    {
+        return g_tidyResult.load(std::memory_order_acquire);
+    }
+
+    Inventory::TidyState Inventory::TidyStatus()
+    {
+        TidyState s{};
+        s.active = g_tidyActive.load(std::memory_order_acquire) || g_tidyRequested.load(std::memory_order_acquire);
+        s.done   = g_tidyDone.load(std::memory_order_acquire);
+        s.total  = g_tidyTotal.load(std::memory_order_acquire);
+        s.stop   = g_tidyStop.load(std::memory_order_acquire);
+        s.serial = g_tidySerial.load(std::memory_order_acquire);
+        return s;
+    }
+
+    void Inventory::BagUsage(int* used, int* cap, int* freeSlots)
+    {
+        if (used) *used = g_bagUsed.load(std::memory_order_acquire);
+        if (cap)  *cap  = g_bagCap.load(std::memory_order_acquire);
+        if (freeSlots) *freeSlots = g_bagFree.load(std::memory_order_acquire);
+    }
+
+    void Inventory::OverCapList(char* out, size_t n)
+    {
+        if (!out || !n) return;
+        std::lock_guard<std::mutex> lk(g_overCapMutex);
+        strncpy_s(out, n, g_overCapList, _TRUNCATE);
+    }
+
+    void Inventory::OversizedList(char* out, size_t n)
+    {
+        if (!out || !n) return;
+        std::lock_guard<std::mutex> lk(g_oversizedMutex);
+        strncpy_s(out, n, g_oversizedList, _TRUNCATE);
+    }
+
+    int Inventory::OversizedStacks(int* extraSlots)
+    {
+        if (extraSlots) *extraSlots = g_oversizedExtra.load(std::memory_order_acquire);
+        return g_oversizedStacks.load(std::memory_order_acquire);
     }
 
     bool Inventory::AddItem(uint16_t typeId, int64_t qty)

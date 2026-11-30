@@ -195,6 +195,7 @@ namespace trinity
         int  invSlotSizeVal  = 700; // 700 is the engine's safe limit (prevents Error 298648703)
         bool invStackSize    = false;
         int  invStackSizeVal = 999999;
+        bool moneyOneStack   = true;  // copper counts as one bag slot (raises only copper's stack max)
 
         // UI Theme: 0=Crimson Red, 1=Cyber Cyan, 2=Neon Purple, 3=Matrix Emerald, 4=Royal Gold, 5=Sunset Orange
         int themeIndex = 0;

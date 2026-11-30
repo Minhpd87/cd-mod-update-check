@@ -165,8 +165,9 @@ namespace trinity::game
 
         inline bool IsSpiritType(int32_t t)
         {
+            // 26 = spirit gauge on PE 3850 (live 2026-11-30: drains on skill use, base 110000).
             return t == StatType_SpiritPool || t == StatType_SpiritPool117 ||
-                   t == StatType_Spirit || t == 18 || t == 21 || t == 23;
+                   t == StatType_Spirit || t == 18 || t == 21 || t == 23 || t == 26;
         }
 
         inline bool IsStaminaType(int32_t t)

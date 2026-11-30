@@ -72,7 +72,7 @@ namespace trinity::ui
     bool     g_needFontRebuild = false;
     float    g_x = 0.0f, g_y = 0.0f, g_width = 0.0f, g_listTop = 0.0f, g_menuTop = 0.0f;
     int      g_rowIndex  = 0;
-    char     g_selectedDesc[256] = {};
+    char     g_selectedDesc[640] = {};
     char     g_selectedItemName[128] = {};
     char     g_selectedItemIcon[64] = {};
     TooltipPreviewInfo g_selectedTooltip = {};
@@ -1352,21 +1352,30 @@ namespace trinity::ui
         }
         g_y += fH;
 
-        // Description box for the selected row.
+        // Description box for the selected row. A '\x01' in the text starts a
+        // warning, drawn in red below the description.
         if (g_selectedDesc[0])
         {
             g_y += 8.0f * s;
             const float  pad   = 12.0f * s;
             const float  wrapW = g_width - pad * 2.0f - 4.0f * s;
             const float  dh    = g_fontBody->FontSize;
-            const ImVec2 dsz   = g_fontBody->CalcTextSizeA(dh, FLT_MAX, wrapW, g_selectedDesc);
+            const char*  warn  = strchr(g_selectedDesc, '\x01');
+            const char*  textEnd = warn ? warn : nullptr;
+            const ImVec2 dsz   = g_fontBody->CalcTextSizeA(dh, FLT_MAX, wrapW, g_selectedDesc, textEnd);
+            const float  gap   = warn ? 8.0f * s : 0.0f;
+            const ImVec2 wsz   = warn ? g_fontBody->CalcTextSizeA(dh, FLT_MAX, wrapW, warn + 1) : ImVec2(0, 0);
 
             const ImVec2 mn(g_x, g_y);
-            const ImVec2 mx(g_x + g_width, g_y + dsz.y + pad * 2.0f);
+            const ImVec2 mx(g_x + g_width, g_y + dsz.y + gap + wsz.y + pad * 2.0f);
+            constexpr ImU32 kWarnRed = IM_COL32(240, 84, 72, 255);
             dl->AddRectFilled(mn, mx, theme::RowBg);
-            dl->AddRectFilled(mn, ImVec2(mn.x + 3.0f * s, mx.y), theme::Accent);
+            dl->AddRectFilled(mn, ImVec2(mn.x + 3.0f * s, mx.y), warn ? kWarnRed : theme::Accent);
             dl->AddText(g_fontBody, dh, ImVec2(mn.x + pad + 4.0f * s, mn.y + pad),
-                        theme::Text, g_selectedDesc, nullptr, wrapW);
+                        theme::Text, g_selectedDesc, textEnd, wrapW);
+            if (warn)
+                dl->AddText(g_fontBody, dh, ImVec2(mn.x + pad + 4.0f * s, mn.y + pad + dsz.y + gap),
+                            kWarnRed, warn + 1, nullptr, wrapW);
         }
 
         // Side-panel Item Tooltip Preview (rich: stats, refinement bars,
@@ -2056,15 +2065,16 @@ namespace trinity::ui
 
         struct ToastItem
         {
-            char      text[120];
+            char      text[240];
             ULONGLONG born;
+            ULONGLONG life;
         };
 
         ToastItem g_toasts[4] = {};
         int       g_toastCount = 0;
     }
 
-    void Toast(const char* fmt, ...)
+    static void PushToast(ULONGLONG life, const char* fmt, va_list ap)
     {
         // Locked: Toast() is also called from the game thread (trust scaling),
         // while DrawToasts()/ToastsActive() run on the render thread.
@@ -2074,12 +2084,25 @@ namespace trinity::ui
         if (g_toastCount < 4) ++g_toastCount;
         for (int i = g_toastCount - 1; i > 0; --i)
             g_toasts[i] = g_toasts[i - 1];
+        vsnprintf(g_toasts[0].text, sizeof(g_toasts[0].text), fmt, ap);
+        g_toasts[0].born = GetTickCount64();
+        g_toasts[0].life = life < kToastIn + kToastOut ? kToastLife : life;
+    }
 
+    void Toast(const char* fmt, ...)
+    {
         va_list ap;
         va_start(ap, fmt);
-        vsnprintf(g_toasts[0].text, sizeof(g_toasts[0].text), fmt, ap);
+        PushToast(kToastLife, fmt, ap);
         va_end(ap);
-        g_toasts[0].born = GetTickCount64();
+    }
+
+    void ToastFor(unsigned lifeMs, const char* fmt, ...)
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        PushToast(lifeMs, fmt, ap);
+        va_end(ap);
     }
 
     bool ToastsActive()
@@ -2088,7 +2111,7 @@ namespace trinity::ui
         std::lock_guard<std::mutex> lock(s_activeMutex);
         const ULONGLONG now = GetTickCount64();
         for (int i = 0; i < g_toastCount; ++i)
-            if (now - g_toasts[i].born < kToastLife)
+            if (now - g_toasts[i].born < g_toasts[i].life)
                 return true;
         return false;
     }
@@ -2109,14 +2132,15 @@ namespace trinity::ui
         float y = io.DisplaySize.y - 110.0f * s;
         for (int i = 0; i < g_toastCount; ++i)
         {
-            const ULONGLONG age = now - g_toasts[i].born;
-            if (age >= kToastLife)
+            const ULONGLONG age  = now - g_toasts[i].born;
+            const ULONGLONG life = g_toasts[i].life;
+            if (age >= life)
                 continue;
 
             float in = age < kToastIn ? static_cast<float>(age) / kToastIn : 1.0f;
             in = 1.0f - (1.0f - in) * (1.0f - in); // ease-out
-            const float out   = age > kToastLife - kToastOut
-                                    ? static_cast<float>(kToastLife - age) / kToastOut
+            const float out   = age > life - kToastOut
+                                    ? static_cast<float>(life - age) / kToastOut
                                     : 1.0f;
             const float alpha = in * out;
 
