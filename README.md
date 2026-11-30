@@ -1,18 +1,46 @@
-# Trinity — Crimson Desert (PE 1.0.0.3840 port)
+# Trinity — Crimson Desert (PE 1.0.0.3850 port)
 
-Trinity is an in-game DirectX 12 mod menu for **Crimson Desert**, originally created by **XeTrinityz**, with vTweak maintenance by **ReXooGen / Lian**. This repository is a community port of Lian's [Trinity v1.4.3](https://github.com/ReXooGen/Trinity) to the current game build, **PE 1.0.0.3840**, with a few extra features. All credit for the original mod and the earlier work goes to the authors listed under [Credits](#credits--acknowledgments).
+Trinity is an in-game DirectX 12 mod menu for **Crimson Desert**, originally created by **XeTrinityz**, with vTweak maintenance by **ReXooGen / Lian**. This repository is a community port of Lian's [Trinity v1.4.3](https://github.com/ReXooGen/Trinity) to the current game build, **PE 1.0.0.3850**, with a few extra features. All credit for the original mod and the earlier work goes to the authors listed under [Credits](#credits--acknowledgments).
 
-Only the current game build is supported. Ports to earlier builds are kept as git tags (`pe3576`, `pe3663`, `pe3663-2`); upstream releases are tagged `v1.x`.
+Only the current game build is supported. Ports to earlier builds are kept as git tags (`pe3576`, `pe3663`, `pe3663-2`, `pe3840`); upstream releases are tagged `v1.x`.
 
 > **Single-player use only.** Do not use this project in online or anti-cheat-protected modes. This community project is not affiliated with or endorsed by Pearl Abyss.
 
 ---
 
-## PE 1.0.0.3840 update
+## PE 1.0.0.3850 update
 
-The source in this repository targets **PE 1.0.0.3840**; the menu shows **Game PE 3840 (Supported)**.
+The source in this repository targets **PE 1.0.0.3850**; the menu shows **Game PE 3850 (Supported)**.
 
-> **Download:** get the 3840 binaries from the [`v1.4.3-pe3840` release](https://github.com/Minhpd87/cd-mod-update-check/releases/tag/v1.4.3-pe3840).
+> **Download:** get the 3850 binaries from the [`v1.4.3-pe3850` release](https://github.com/Minhpd87/cd-mod-update-check/releases/tag/v1.4.3-pe3850).
+
+All 92 signatures still matched on 3850; the data-table globals moved by `-0x80`. The rest of this update is fixes and new inventory options.
+
+### Fixes and changes
+
+| Area | Problem | Fix |
+| :--- | :--- | :--- |
+| **Slot Size** | Turning it off could cut a storage (bag, housing chests) below the items it holds; the game then refuses new items there, so quest pick-ups such as food or fish could vanish | Off returns each storage to its normal size (default + bought expansions) but never below its contents, rounded up to 10 (349 items -> 350). While Slot Size is off, any storage loaded over-full is lifted to fit automatically |
+| **Slot Size** | 700 could shrink a storage the game itself makes larger (a fully upgraded Private Storage holds 1000) | On: every storage gets the larger of the Slot Size value, its own game size and its contents |
+| **Slot Size** | After a reload the raised limits were read back as "normal", and expansions from one character leaked into another | The game's vanilla limits are stored once in `Trinity_SlotExpand.ini`; expansions are read from the loaded save; values Trinity set itself are never recorded |
+| **Bag rows** | Add Item, Free Crafting and Tidy stopped at the bag's allocated rows (300) even with a 700 cap | They grow the row list with the game's own routine, in steps of 100, exactly as a pick-up does |
+| **Add Item / Free Crafting** | Large adds made one oversized stack, which the inventory screen counts as many slots | Adds are split into normal-size stacks (partial stacks are filled first) |
+| **Infinite Spirit** | Spirit drained on skill use | Covers the spirit stat used on 3850 (type 26) |
+| **No Bounty** | Wanted table name read wrongly | Fixed name lookup |
+| **Add Item** | The old fallback add path reported success without anything reaching the bag | Disabled; a failed add now says so |
+
+### New options (Inventory tab)
+
+- **Tidy Oversized Stacks** — splits stacks above the game's normal size into normal stacks, with progress, the item list in the description and a red warning when it cannot finish.
+- **Money In One Slot** — copper stays in one slot of any size; does not conflict with Max Stack Size.
+
+### Tested in game on 3850
+
+God Mode, Infinite Stamina, Infinite Spirit, Add Item (stack split, bag row growth), No Bounty, Slot Size on / off, Tidy Oversized Stacks. The other features use the same code and signatures as the 3840 build but have not been re-checked on 3850.
+
+---
+
+## PE 1.0.0.3840 port (carried forward)
 
 ### What the game update changed
 
@@ -45,6 +73,7 @@ Features not in this list have not been checked on 3840.
 
 - **A gem removed with Trinity's editor keeps its ability** (for example an Abyss Gear sword skill) until you **reload the save**. Extracting the gem with the **game's own menu** removes the ability immediately. Why: the game takes the old item's effects off the character before applying the new ones, while Trinity only rewrites the socket data. Calling the game's routine for this from Trinity's thread faults, because it needs data that exists only on the game's server threads, so it is not included.
 - **Slot Size:** do not load a save in the first 20 seconds or so after starting the game, or the bag may show the old limit until you reload.
+- **Slot Size:** bag expansions appear to be shared between saves by the game, so turning Slot Size off on one save and loading another can show the first save's size until Slot Size is switched on and off once there.
 - Some item icons in the menu are missing.
 - Money: the top-right HUD total updates after one buy or sell (also after a game start or a core reload).
 - Free Crafting: the Kuku Pot tree's "+" badge does not refresh (cosmetic only).
@@ -332,7 +361,7 @@ Trinity is fully open-source under the MIT license. We gratefully acknowledge al
 - **lucasfelipe24** — TU 2.04.02 compatibility (PR #2): re-derived signatures, ItemDef/table re-layouts, the native add-item recipe, the trust component poll, pak manifest parsing, and the 2.04 revision gate ([PR #2](https://github.com/ReXooGen/Trinity/pull/2))
 - **patoangolano** — TU 2.03.02 fork research ([trinity-crimson-desert-mounts](https://github.com/patoangolano/trinity-crimson-desert-mounts)); the swapchain-recreation crash fix in `6d81c98` is ported from their overlay work
 - **ReXooGen / Lian** — Additional vTweak features, localization, maintenance, and the 3446 live-validation + repair pass on top of PR #2 ([https://github.com/ReXooGen/Trinity](https://github.com/ReXooGen/Trinity))
-- **Minhpd87** — PE 1.0.0.3576 / 3663 / 3840 port, hot-reload loader, Free Crafting, Infinite Quick-Use / Items / Ammo, underwater breath (this repository)
+- **Minhpd87** — PE 1.0.0.3576 / 3663 / 3840 / 3850 port, hot-reload loader, Free Crafting, Infinite Quick-Use / Items / Ammo, underwater breath (this repository)
 
 ---
 *Crimson Desert is a trademark of Pearl Abyss. This project is open-source under the MIT license and intended solely for single-player modding and educational purposes.*
